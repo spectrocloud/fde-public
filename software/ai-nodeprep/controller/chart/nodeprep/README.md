@@ -105,6 +105,13 @@ A profile without a `selection` block adopts no nodes.
 | `northSouth.numVFs` | VFs per DPU function when DPU management is enabled. | Integer or numeric string | `0` | No |
 | `northSouth.offloadEngine` | Enables DPU management. `true` flashes and configures BlueField DPUs; `false` leaves DPUs untouched. | Boolean | `false` | No |
 
+### `devicePassthrough` — PCI functions for vfio-pci
+
+| **Parameter** | **Description** | **Type** | **Default Value** | **Required** |
+|---|---|---|---|---|
+| `devicePassthrough.enabled` | Binds every matching PCI function to `vfio-pci` for VM assignment. Requires `driverctl` on the host and an active IOMMU. Disabling does not undo earlier bindings. | Boolean | `false` | No |
+| `devicePassthrough.deviceIDs` | PCI IDs to hand to `vfio-pci`, as `vendor:device` (for example `10de:2bb5`). An ID with no matching function is reported but does not block the walk. | List of strings | `[]` | No |
+
 ### `rails` — fabric adapters
 
 | **Parameter** | **Description** | **Type** | **Default Value** | **Required** |
@@ -171,6 +178,7 @@ Reserved: accepted by the schema but not applied yet.
 
 ## Upgrade
 
+- **Upgrading to 1.2.0** adds `spec.devicePassthrough` for PCI passthrough preparation (bind matching devices to `vfio-pci` via `driverctl`). The CRDs are chart templates, so a Helm or Palette upgrade applies the new schema automatically; no manual CRD step is required. Existing profiles and NodePrep ledgers are preserved. Add `driverctl` to `firmware.doca.packages` on profiles that enable the feature; the IOMMU kernel parameters are staged automatically when needed.
 - **Upgrading to 1.1.0** adds `selection.waitForFipsKernel`. The CRDs are chart templates, so a Helm or Palette upgrade applies the new schema automatically; no manual CRD step is required. Upgrades preserve existing `NodePrep` and `NodePrepProfile` objects and their progress ledgers.
   - Retry behavior also changed: a step now gets 10 counted attempts with a longer exponential backoff, and failures caused by an unavailable Kubernetes API server or a DNS server temporarily failing to respond no longer consume the retry budget.
   - A DNS name that does not resolve (`no such host`, `name or service not known`) is treated as a configuration error and still consumes the budget.

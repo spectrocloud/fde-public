@@ -47,6 +47,7 @@ spec:
       - netplan.io
       - pv
       - psmisc
+      # - driverctl    # required by spec.devicePassthrough (vfio-pci overrides)
     aptUpgrade: false
 
   eastWest: # LINKTYPE_EW=2, NUMVF_EW=8, MTU_EW=9216, ESWITCH_MODE=switchdev
@@ -103,3 +104,22 @@ spec:
 
   nfsRdma:
     enabled: false
+
+  # PCI device passthrough preparation (1.2.0): every PCI function carrying
+  # one of these vendor:device IDs is unbound from its host driver and bound
+  # to vfio-pci through driverctl. driverctl persists the override in
+  # /etc/driverctl.d and its udev rule replays it at every boot.
+  #
+  # Requirements:
+  #   - driverctl must be installed: add it to firmware.doca.packages below
+  #   - the host IOMMU must be active (when it is not, nodeprep stages the
+  #     kernel parameters and reboots before the Finalizing walk reaches this
+  #     step; hostBoot.iommu=off leaves the decision to the operator)
+  #   - policy.hostMutations and the agent's -host-mutations must be on
+  #
+  # Disabling the section does not undo bindings a previous profile made; the
+  # step skips and the devices stay on vfio-pci.
+  #devicePassthrough:
+  #  enabled: true
+  #  deviceIDs:
+  #    - 10de:2bb5

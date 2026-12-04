@@ -224,6 +224,35 @@ spec:
                         sf/smf normalize to true, none to false) in stored objects or
                         pack-templated form; the controller normalizes those on decode.
                       type: boolean
+                devicePassthrough:
+                  description: >-
+                    PCI device passthrough preparation (1.2.0): matching PCI
+                    functions are unbound from their current driver and bound to
+                    vfio-pci through driverctl, which makes the binding persistent
+                    across reboots. Requires IOMMU; when it is not active the
+                    provisioning stage stages the kernel parameters and the walk
+                    reboots before this preparation runs. Omitted or enabled=false
+                    (the default) leaves every device untouched.
+                  type: object
+                  properties:
+                    enabled:
+                      description: >-
+                        Gates passthrough preparation. false/omitted (the default)
+                        performs no driver changes and does not undo bindings made
+                        by an earlier profile.
+                      type: boolean
+                      default: false
+                    deviceIDs:
+                      description: >-
+                        PCI vendor:device IDs to hand to vfio-pci, e.g.
+                        "10de:2bb5". Every function on the node carrying one of
+                        these IDs is a target. An ID with no matching function is
+                        reported but does not block the walk, so one profile can
+                        be applied to a fleet with heterogeneous hardware.
+                      type: array
+                      items:
+                        type: string
+                        pattern: '^[0-9a-fA-F]{4}:[0-9a-fA-F]{4}$'
                 rails:
                   description: Rail assignment by PCI function ("05:00").
                   type: array

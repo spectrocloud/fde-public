@@ -108,6 +108,10 @@ var (
 	flexHugepagesFields      = map[string]bool{"pages1G": true, "pages2M": true}
 	flexPolicyFields         = map[string]bool{"maxConcurrentFlashes": true}
 	flexControlPlaneFields   = map[string]bool{"expectedCount": true}
+	// devicePassthrough.enabled is a plain boolean in the CRD, but Palette
+	// pack templating can render it as the string "true"/"false"; normalize
+	// it like offloadEngine so the Go structs never see the string form.
+	flexDevicePassthroughBoolFields = map[string]bool{"enabled": true}
 )
 
 // The alias indirection is the standard custom-unmarshal escape hatch: the
@@ -159,4 +163,13 @@ func (c *ControlPlaneSpec) UnmarshalJSON(b []byte) error {
 		return err
 	}
 	return json.Unmarshal(raw, (*alias)(c))
+}
+
+func (d *DevicePassthroughSpec) UnmarshalJSON(b []byte) error {
+	type alias DevicePassthroughSpec
+	raw, err := flexNormalizeBoolFields(b, flexDevicePassthroughBoolFields)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(raw, (*alias)(d))
 }

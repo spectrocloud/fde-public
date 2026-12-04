@@ -2428,10 +2428,44 @@
      <code>pool-13</code> survived the identical sequence.</p>
 </div>
 
+<h2><span class="no">§7</span>1.2.0 — PCI device passthrough preparation (live)</h2>
+<p><b>Feature:</b> <code>spec.devicePassthrough { enabled, deviceIDs[] }</code> hands every PCI function
+   whose <code>vendor:device</code> ID is listed to <code>vfio-pci</code>. The <code>devicePassthrough</code>
+   Finalizing step (critical, boot-verified) runs <code>driverctl set-override &lt;pci&gt; vfio-pci</code>,
+   which unbinds the host driver, binds <code>vfio-pci</code> and persists the override under
+   <code>/etc/driverctl.d/pci-&lt;pci&gt;</code>; driverctl's udev rule replays it at boot through
+   <code>driverctl@&lt;device&gt;.service</code>. The provisioning stage stages the vendor IOMMU parameter
+   and <code>iommu=pt</code> when the running kernel has no active IOMMU, so the walk reboots with them
+   before this step runs. An ID with no matching function is reported and does not block; the section is
+   off by default and <code>enabled=false</code> never undoes an earlier binding.</p>
+<div class="callout ok">
+  <p><b>Live verification</b> (maas-adr-211, node <code>bm-a-rtx6k-2</code>, 2× NVIDIA <code>10de:2bb5</code>,
+     IOMMU active with 174 groups, driverctl 0.115-1): enabling the section with
+     <code>deviceIDs: [10de:2bb5]</code> and adding <code>driverctl</code> to
+     <code>firmware.doca.packages</code> bumped the profile generation and re-walked the node. The step
+     bound both functions to <code>vfio-pci</code>, and the ledger recorded
+     <i>"bound to vfio-pci with persistent driverctl overrides: 0000:b2:00.0, 0000:b4:00.0; IOMMU active
+     (174 groups)"</i>. <code>driverctl list-persisted</code> shows both addresses on <code>vfio-pci</code>,
+     <code>/etc/driverctl.d/</code> holds both override files, and the critical boot-verify pass re-read the
+     same state to Done. NodePrep returned to Ready with <code>BootVerified=True</code> and the taint released.
+     The boot-replay path was exercised directly with <code>driverctl load-override 0000:b2:00.0</code>
+     (the exact command in the udev unit's <code>ExecStart</code>): exit 0, still <code>vfio-pci</code>.</p>
+</div>
+<div class="callout warn">
+  <p><b>Passthrough targets must be idle.</b> The first attempt timed out at the agent's 2-minute exec
+     bound: the NVIDIA driver's remove path waited on a non-zero usage count
+     (<code>NVRM: Attempting to remove device 0000:b2:00.0 with non-zero usage count!</code>) held by the
+     GPU operator — <code>nvidia-persistenced</code> in the driver pod, the DRA kubelet plugin, and
+     <code>dcgm-exporter</code>. Once those consumers were stopped, the remove completed, driverctl bound the
+     device and saved the override, and the retry pass verified it. The step's timeout message now names
+     this class of holder. A GPU operator and vfio passthrough are mutually exclusive for the same device;
+     exclude passthrough nodes from its driver/exporter workloads or stop them before the walk reaches
+     Finalizing.</p>
+</div>
 <footer>
   NP-COV-001 · generated from live cluster evidence (NodePrep ledger, Kubernetes events, agent pod logs,
   host journal) · nodes bm-a-rtx6k-7 / bm-a-rtx6k-6, bl-r1-c2-02 / bl-r1-c2-04; run 3: bl-r1-c2-05 /
-  bl-r1-c2-06, vm-cp-pool-13 / -15 / -14 · controller/agent 0.1.10 → 1.1.0 · sibling document to
+  bl-r1-c2-06, vm-cp-pool-13 / -15 / -14; 1.2.0: bm-a-rtx6k-2 (maas-adr-211) · controller/agent 0.1.10 → 1.2.0 · sibling document to
   design/nodeprep-controller-design.html (NP-CTRL-001)
 </footer>
 

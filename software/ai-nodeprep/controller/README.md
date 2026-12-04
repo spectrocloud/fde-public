@@ -69,9 +69,13 @@ Real, exercised end-to-end:
   control-plane quorum admission, expressed as conditions the agent gates on.
 - **Inventory**: PCI scan of GPUs (0x10de) and Mellanox (0x15b3) via sysfs,
   written to status; rail assignment from `spec.rails`.
-- **Step ledger**: every step carries state/attempts/message; 5 failed
+- **Step ledger**: every step carries state/attempts/message; 10 failed
   attempts → phase Failed (recoverable with the
   `nodeprep.spectrocloud.com/resume` annotation).
+- **PCI passthrough (1.2.0)**: `spec.devicePassthrough` binds every PCI
+  function whose `vendor:device` ID is configured to `vfio-pci` through
+  `driverctl`, persisting the override across boots. Live-verified on two
+  NVIDIA `10de:2bb5` functions (see above).
 
 Detect-first steps (report Blocked honestly rather than half-configure):
 `downloads` is fully real (HTTP + sha256 + atomic rename); `ibCoreNetns`,
@@ -138,6 +142,47 @@ DPDK interface after `losslessRoce` has configured it — the bash's
 ordering, so the PFC/ECN work lands on the PF before OVS's PMD takes it
 over. OVS absence (no `ovs-vsctl`, no `openvswitch-switch` unit) reports
 Blocked with the remedy rather than half-configuring.
+
+## PCI device passthrough (1.2.0)
+
+`spec.devicePassthrough` prepares PCI functions for userspace assignment
+(KubeVirt host devices) by moving them from their host driver to `vfio-pci`:
+
+```yaml
+spec:
+  devicePassthrough:
+    enabled: true
+    deviceIDs:
+      - 10de:2bb5
+```
+
+Every PCI function on the node carrying one of the `vendor:device` IDs is a
+target. The `devicePassthrough` Finalizing step runs
+`driverctl set-override <pci> vfio-pci`, which unbinds the current driver,
+binds `vfio-pci`, and saves the override in `/etc/driverctl.d/pci-<pci>`.
+driverctl's udev rule replays that override at every boot, so the binding
+survives reboots without a nodeprep-initiated one. The step is critical:
+boot-verify re-checks the binding every five minutes and repairs it if a host
+driver wins a boot race.
+
+Requirements and semantics:
+
+- **driverctl must be installed on the host.** Add `driverctl` to
+  `firmware.doca.packages`; without it the step reports `Blocked` with that
+  remedy rather than writing sysfs itself.
+- **The IOMMU must be active.** vfio-pci devices are unusable by a VM
+  without it. When `/sys/kernel/iommu_groups` is empty, the step reports
+  `Blocked`; the provisioning stage stages the vendor IOMMU parameter plus
+  `iommu=pt` in the grub drop-in whenever the feature is on and the IOMMU is
+  inactive, so the walk reboots with them before Finalizing. `hostBoot.iommu:
+  off` suppresses the staging, leaving the operator responsible.
+- **Mutations must be allowed**: `policy.hostMutations: true` and the agent's
+  `-host-mutations`.
+- **An ID with no matching function does not block.** The ledger message
+  names it, so one profile can cover a fleet with heterogeneous hardware.
+- **`enabled: false` (the default) does not undo earlier bindings.** The step
+  skips; devices a previous profile moved to vfio-pci stay there. Return a
+  device with `driverctl unset-override <pci>` on the host.
 
 ## Safety model
 

@@ -76,6 +76,10 @@ var stepDefs = []stepDef{
 	{name: "losslessRoce", stage: v1alpha1.PhaseFinalizing, critical: true, run: stepLosslessRoce},
 	{name: "ovsBridges", stage: v1alpha1.PhaseFinalizing, critical: true, run: stepOvsBridges},
 	{name: "disableACS", stage: v1alpha1.PhaseFinalizing, critical: true, run: stepDisableACS},
+	// Passthrough preparation runs after the hardware-configuration steps so
+	// a device that is also a firmware/rail target is fully configured before
+	// its host driver goes away (1.2.0).
+	{name: "devicePassthrough", stage: v1alpha1.PhaseFinalizing, critical: true, run: stepDevicePassthrough},
 	{name: "kubeletState", stage: v1alpha1.PhaseFinalizing, run: stepKubeletState},
 	{name: "nfsRdma", stage: v1alpha1.PhaseFinalizing, run: stepNfsRdma},
 	{name: "driverReadyMarker", stage: v1alpha1.PhaseFinalizing, run: stepDriverReady},
@@ -249,6 +253,22 @@ func grubWantParams(profile *v1alpha1.NodePrepProfile) []string {
 		}
 		want = appendUnique(want, "iommu=pt")
 		want = appendUnique(want, "pci=realloc")
+	}
+	// PCI passthrough needs the IOMMU too (KubeVirt host devices, 1.2.0).
+	// When the running kernel already has an active IOMMU (populated
+	// iommu_groups — some kernels/firmware enable it without an explicit
+	// cmdline parameter), no cmdline change is staged and the walk does not
+	// pay a reboot for it. hostBoot.iommu=off is honoured: the passthrough
+	// step then reports the missing prerequisite instead of overriding an
+	// explicit operator choice.
+	if profile.Spec.DevicePassthrough.On() && !strings.EqualFold(hb.IOMMU, "off") && !iommuActive() {
+		switch grubCPUVendor() {
+		case "intel":
+			want = appendUnique(want, "intel_iommu=on")
+		case "amd":
+			want = appendUnique(want, "amd_iommu=on")
+		}
+		want = appendUnique(want, "iommu=pt")
 	}
 	if hb.Hugepages.Pages1G > 0 {
 		want = append(want, "default_hugepagesz=1G", fmt.Sprintf("hugepagesz=1G"), fmt.Sprintf("hugepages=%d", hb.Hugepages.Pages1G))
