@@ -2462,6 +2462,37 @@
      exclude passthrough nodes from its driver/exporter workloads or stop them before the walk reaches
      Finalizing.</p>
 </div>
+<h2><span class="no">§8</span>1.2.0 — ACS storage-bridge safety (live)</h2>
+<p><b>Fix:</b> <code>stepDisableACS</code> no longer sweeps every PCI function that exposes ACS.
+   <code>storageBridgeBDFs()</code> resolves every local NVMe controller
+   (<code>/sys/class/nvme</code>) and SCSI/SATA disk (<code>/sys/block/sd*</code>) to its PCI path
+   and excludes every component above the endpoint — the bridges that must keep ACS. Excluded
+   bridges are skipped before any <code>setpci</code> read or write and named in the ledger. A
+   missing/unresolvable device link, or PCI-backed storage with no derivable bridge, blocks the
+   step instead of falling back to a blanket sweep. Virtual entries (<code>dm-*</code>,
+   <code>md*</code>, <code>loop*</code>, <code>zram*</code>, <code>ram*</code>) and fabric paths
+   contribute no bridges.</p>
+<div class="callout ok">
+  <p><b>Live verification</b> (maas-adr-211, node <code>bm-a-rtx6k-2</code>, same five-NVMe
+     topology as the lab node). Temporarily enabling <code>policy.disableACS</code> produced the
+     ledger message:</p>
+  <p><code>no ACS changes: 56 already clear, 319 without ACS capability; left ACS enabled on
+     storage-facing bridges: 0000:3d:06.0, 0000:89:02.0, 0000:89:04.0, 0001:89:02.0,
+     0001:89:04.0</code></p>
+  <p>Afterwards all five storage bridges still read <code>001d</code>; the GPU-facing bridges
+     <code>0000:af:02.0</code>, <code>0000:b1:00.0</code>, <code>0000:b1:02.0</code> and the NIC
+     bridge <code>0001:63:02.0</code> read <code>0000</code>; <code>0000:b0:00.0</code> has no ACS
+     capability (expected <code>noACS</code>). No <code>setpci</code> was run against an excluded
+     bridge. The 40 GB corruption harness was not rerun here; the lab A/B in the controller README
+     remains the corruption evidence.</p>
+</div>
+<div class="callout warn">
+  <p><b>Opt-in remains unsafe by design if the topology is hidden.</b> A block device behind a
+     fabric (NVMe-oF) resolves to a virtual path and is treated as no local bridge; a PCI-backed
+     device whose path cannot be resolved blocks the step. The optional P2P-target allowlist was not
+     implemented — the storage exclusion guard is — so the step still clears ACS on non-storage
+     bridges. That is the intended scope of the fix: protect storage, keep the P2P sweep.</p>
+</div>
 <footer>
   NP-COV-001 · generated from live cluster evidence (NodePrep ledger, Kubernetes events, agent pod logs,
   host journal) · nodes bm-a-rtx6k-7 / bm-a-rtx6k-6, bl-r1-c2-02 / bl-r1-c2-04; run 3: bl-r1-c2-05 /

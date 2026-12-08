@@ -315,6 +315,14 @@ spec:
                     controlDPU:
                       type: boolean
                     disableACS:
+                      description: >-
+                        Clears the PCIe ACS Control Register on PCI functions
+                        for peer-to-peer traffic (GPU/GPU, GPU/NIC). Bridges
+                        upstream of a local block device (NVMe, SCSI/SATA) are
+                        never touched: clearing ACS there causes silent storage
+                        corruption under translated VT-d. If the storage
+                        topology cannot be resolved the step blocks instead of
+                        sweeping.
                       type: boolean
                     maxConcurrentFlashes:
                       description: Fleet flash window; 0 = unlimited.

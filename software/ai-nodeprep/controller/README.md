@@ -184,6 +184,198 @@ Requirements and semantics:
   skips; devices a previous profile moved to vfio-pci stay there. Return a
   device with `driverctl unset-override <pci>` on the host.
 
+## ACS disabling and storage-facing bridges (safety)
+
+`policy.disableACS` exists for peer-to-peer traffic (GPU/GPU, GPU/NIC). It must
+**never** clear the ACS Control Register on a PCIe bridge that lies upstream of
+local storage. On the lab HPE DL380a Gen12 (Xeon 6710E, VT-d translating),
+clearing ACS on storage-facing bridges produced silent NVMe data corruption;
+clearing it on the GPU-facing bridges only did not.
+
+### Evidence (lab, `7.0.0-44-generic`, VT-d `Default domain type: Translated`, all NVMe `max_sectors_kb=128`)
+
+Harness: 8 concurrent 256 MiB buffered writers, 20 rounds = 40 GB per device,
+`sync` + `drop_caches` + sha256 verification. A failure appears as one 4 KiB
+page of `0xFF` at offset X plus 16 pages at X + 64 KiB (a 128 KiB writeback
+unit), or as an NVMe `I/O Error (sct 0x0 / sc 0x4)` on a 256-block write.
+
+| ACS state | Boot NVMe (HPE RAID1) | Data NVMe (KIOXIA CM7) |
+|---|---|---|
+| `1d` (enabled) on all bridges | clean — 20 rounds / 40 GB; 60 rounds / 120 GB on a fresh install | clean — same |
+| `0000` on every bridge that exposes ACS (today's step) | **corrupt** — 9/20 rounds, silent | **corrupt** — 2/20 rounds + 8 `sc 0x4` |
+| `0000` only on GPU-facing bridges (`0000:af:02.0`, `0000:b1:00.0`, `0000:b1:02.0`), storage bridges left `1d` | clean — 20 rounds / 40 GB | clean — 20 rounds / 40 GB |
+
+The tight A/B was within one boot: same kernel, packages, command line and
+boot ID; only the ACS registers changed (`1d` → `0000`) and a clean run became
+a corrupting one. Workarounds that hide the fault (`iommu=pt`,
+`max_sectors_kb=64`) confirm the path: VT-d translated DMA of buffered
+requests larger than 64 KiB.
+
+### Safe rule
+
+- **Never clear ACS on a bridge that is an ancestor of a local block device** —
+  NVMe, SATA/SAS/RAID controllers, including the boot device (which may be an
+  NVMe RAID controller; on the lab node `/` is behind `0000:3d:06.0` and the
+  data LVM is behind `0000:89:02.0`, `0000:89:04.0`, `0001:89:02.0` and
+  `0001:89:04.0`).
+- GPU-facing bridges are safe to clear (verified).
+- NIC-facing bridges are safe to clear in our test: ACS `0000` only on
+  `0001:63:02.0` (the bonded `bnxt_en` NICs' root port), with the storage and
+  GPU bridges left `1d`, gave 0 mismatches and 0 `sc 0x4` over 40 GB per
+  device. They are still not needed for the storage fix — the rule is about
+  storage-facing bridges only.
+- If the topology cannot be resolved, **fail safe**: clear nothing and report
+  `Blocked`/`Failed` with the reason. A blanket sweep over every device is not
+  acceptable.
+
+### Deriving the exclusion set (host sysfs)
+
+The agent pod sees the host PCI tree through `/sys` read-only. Do **not** derive
+NVMe bridges from `/sys/block/nvme*n1/device`: with NVMe multipath that link
+points at the virtual subsystem (`/sys/devices/virtual/nvme-subsystem/nvme-subsysN`),
+not the PCI function. Enumerate the controller class instead —
+`/sys/class/nvme/nvmeX/device` resolves to the PCI function — plus SCSI/SATA
+block devices via `/sys/block/sd*/device` (or
+`/sys/class/scsi_host/host*/device`). Extract every PCI address component from
+the resolved path; all components except the endpoint itself are bridges that
+must keep ACS:
+
+```sh
+# NVMe controllers (PCI-backed), including multipath namespaces
+for c in /sys/class/nvme/nvme*; do
+  [ -e "$c/device" ] || continue
+  p=$(readlink -f "$c/device")
+  echo "$(basename "$c") -> $p"
+  echo "$p" | grep -oE '[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]' | sed '$d'
+done
+# SCSI/SATA/SAS disks, if any
+for d in /sys/block/sd*; do
+  [ -e "$d/device" ] || continue
+  p=$(readlink -f "$d/device")
+  echo "$(basename "$d") -> $p"
+  echo "$p" | grep -oE '[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]' | sed '$d'
+done
+```
+
+`dm-*`, `md*`, `loop*`, `zram*` and `ram*` are virtual: skip them; their
+physical devices are enumerated separately (an LVM root over NVMe is covered by
+the controller entry). A fabric controller (NVMe-oF) may resolve to
+`/sys/devices/virtual/...` with no PCI components — treat that as "no local
+bridges", not an error.
+
+Example for the lab node (after resolution):
+
+| Controller | PCI path components | Bridges to exclude |
+|---|---|---|
+| `nvme0` (boot) | `0000:3d:06.0` / `0000:3e:00.0` | `0000:3d:06.0` |
+| `nvme1` | `0001:89:04.0` / `0001:8b:00.0` | `0001:89:04.0` |
+| `nvme2` | `0001:89:02.0` / `0001:8a:00.0` | `0001:89:02.0` |
+| `nvme3` | `0000:89:02.0` / `0000:8a:00.0` | `0000:89:02.0` |
+| `nvme4` | `0000:89:04.0` / `0000:8b:00.0` | `0000:89:04.0` |
+
+Note the multi-domain form (`0000:` and `0001:`); normalise BDFs the same way
+`lspci -d '*:*:*'` prints them. Bridges without an ACS capability (for example
+`0000:b0:00.0` on the lab node) already land in the `noACS` bucket on read
+error; that is not a failure and must not block the step.
+
+### Implementation checklist
+
+> **Implemented in 1.2.0.** `storageBridgeBDFs()` and the fail-closed
+> preconditions live in `internal/agent/steps_mellanox.go`; the sweep skips
+> the derived BDFs before any `setpci` read or write, and the ledger names
+> them. The optional allowlist in step 6 is *not* implemented — the storage
+> exclusion guard is. Live validation is recorded below.
+
+1. `internal/agent/steps_mellanox.go`: add `storageBridgeBDFs()` that walks
+   `/sys/class/nvme` (controllers) and `/sys/block/sd*` (SCSI/SATA) as above
+   and returns `map[string]struct{}` of bridge BDFs. Make the sysfs roots
+   overridable for tests, following the existing `sysClassNetRoot` /
+   `defaultSysClassNetRoot` pattern (`writeEcnAttr`, ~L1312). Do not use
+   `/sys/block/nvme*n1/device` — under multipath it is the virtual
+   nvme-subsystem, not the PCI function.
+2. In `stepDisableACS` (~L1342, after the `setpci` and `lspci -d '*:*:*'`
+   preconditions), compute the set before the sweep. If the walk fails or
+   yields nothing while local block devices exist, return `StepBlocked` with a
+   clear reason instead of sweeping.
+3. In the per-BDF loop (`val, err := a.setpciACS(bdf, "")`), skip any BDF in
+   the set and append it to a new `skippedStorage` bucket. Do not read or write
+   those devices.
+4. Extend `acsSummary` (~L1400) to name the skipped bridges — "left ACS
+   enabled on storage-facing bridges: …" — alongside the existing "disabled ACS
+   on: …" list. The step message is the mutation record, so the exclusion must
+   be visible there (and counts alone are not enough for these).
+5. Keep the post-write readback check for the devices that are written; leave
+   the `noACS` and `already` buckets as they are.
+6. Optional, stronger design: replace the blanket sweep with an **allowlist**
+   of bridges upstream of the P2P targets (`spec.devicePassthrough.deviceIDs`
+   and the Mellanox rails). That automatically protects storage and avoids
+   touching unrelated bridges, but shared upstream bridges must be included for
+   P2P to work. If you take this route, the storage exclusion is still worth
+   keeping as a guard.
+7. Update the operator-facing text: `chart/nodeprep/README.md` (the
+   `policy.disableACS` row, ~L142) and the CRD field description
+   (`chart/nodeprep/templates/crd-nodeprepprofile.yaml`, ~L317) currently say
+   "Disables PCIe ACS on adapters"; make them state the storage restriction.
+8. Tests: unit-test `storageBridgeBDFs` against a temp sysfs fixture covering
+   NVMe, SCSI, LVM `dm-*`, both PCI domains and a missing `device` link;
+   golden-test the step message with a non-empty `skippedStorage`; and add a
+   case where the topology cannot be resolved, expecting `Blocked`.
+
+### Validation on hardware
+
+- After the step, `setpci -s <storage bridge> ECAP_ACS+0x6.w` must still return
+  its original value (`1d` on this platform) and GPU-facing bridges must read
+  `0000`.
+- Run the 40 GB-per-device harness (20 rounds, 8 × 256 MiB buffered writers on
+  both the boot and data devices, `sync` + `drop_caches` + sha256): require 0
+  mismatches and 0 `I/O Error (sct` lines; 60 rounds per device when time
+  allows.
+- A failure signature to look for: whole `0xFF`/`0x00` pages in the 1 + 16
+  pages-at-64-KiB pattern, or `sc 0x4` on 256-block writes.
+
+#### Live validation (1.2.0, maas-adr-211 / `bm-a-rtx6k-2`)
+
+Same topology as the lab node: `nvme0` behind `0000:3d:06.0`, `nvme1` behind
+`0001:89:04.0`, `nvme2` behind `0001:89:02.0`, `nvme3` behind
+`0000:89:02.0`, `nvme4` behind `0000:89:04.0`. With `policy.disableACS: true`
+temporarily enabled, the step reported:
+
+```
+no ACS changes: 56 already clear, 319 without ACS capability;
+left ACS enabled on storage-facing bridges: 0000:3d:06.0, 0000:89:02.0,
+0000:89:04.0, 0001:89:02.0, 0001:89:04.0
+```
+
+Readbacks afterwards: all five storage bridges still `001d`; the GPU-facing
+bridges `0000:af:02.0`, `0000:b1:00.0`, `0000:b1:02.0` and the NIC bridge
+`0001:63:02.0` read `0000`; `0000:b0:00.0` exposes no ACS capability (the
+expected `noACS` case). The step ran no `setpci` against any excluded bridge.
+The 40 GB corruption harness was not rerun on this cluster; the exclusion is
+the behavior it clears the way for, and the lab A/B above remains the
+corruption evidence.
+
+### Why this happens
+
+Clearing ACS (`1d` → `0000`) disables Source Validation, Request Redirect,
+Upstream Forwarding and Egress Control on the bridge. VT-d selects the
+translation context by Requester ID; with those protections off, multi-page
+(128 KiB) writeback can be translated through the wrong context — writes land
+in the wrong host pages (the intended LBA still reads erased `0xFF`) or the
+mapping fails (`sc 0x4`). Requests at or below 64 KiB, and identity-mapped
+(`iommu=pt`) requests of any size, are unaffected. The 64 KiB boundary is
+`iova_rcache_range()`; `max_sectors_kb` is 128 KiB because that is the largest
+IOVA range-cache class.
+
+### References
+
+- Lab investigation: Ubuntu bug report draft
+  `ubuntu-bug-report-nvme-iommu-corruption.md` — ACS A/B, 1+16-page geometry,
+  corrupted containerd blobs and Go binaries.
+- Lab topology: GPUs `0000:b2:00.0`/`0000:b4:00.0` behind
+  `0000:af:02.0`/`0000:b0:00.0`/`0000:b1:00.0`/`0000:b1:02.0`; storage behind
+  `0000:3d:06.0` and `0000/0001:89:02.0`/`89:04.0`; NICs
+  `0001:64:00.0/.1` behind `0001:63:02.0`.
+
 ## Safety model
 
 Any host mutation requires **both**:

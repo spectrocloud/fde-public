@@ -139,7 +139,7 @@ Only adapters listed here are configured.
 | **Parameter** | **Description** | **Type** | **Default Value** | **Required** |
 |---|---|---|---|---|
 | `policy.controlDPU` | Allows DPU control. Required in addition to `northSouth.offloadEngine=true`. | Boolean | `false` | No |
-| `policy.disableACS` | Disables PCIe ACS on adapters, which peer-to-peer GPU traffic requires. | Boolean | `false` | No |
+| `policy.disableACS` | Disables PCIe ACS on adapters, which peer-to-peer GPU traffic requires. Bridges upstream of local block devices (NVMe, SCSI/SATA) are **never** touched — clearing ACS there causes silent storage corruption under translated VT-d — and if the storage topology cannot be resolved the step blocks instead of sweeping. | Boolean | `false` | No |
 | `policy.maxConcurrentFlashes` | Fleet-wide flash window: how many nodes may flash at once. `0` means unlimited. | Integer or numeric string | `0` | No |
 | `policy.capiPause` | Pauses the CAPI Machine while the node is prepared. | Boolean | `false` | No |
 | `policy.workerRoleLabel` | Adds and restores the Kubernetes worker role label when the node is Ready; `ignore` leaves it untouched. | String (`manage`, `ignore`) | `manage` | No |
