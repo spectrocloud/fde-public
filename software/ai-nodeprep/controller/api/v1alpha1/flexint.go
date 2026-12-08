@@ -111,7 +111,7 @@ var (
 	// devicePassthrough.enabled is a plain boolean in the CRD, but Palette
 	// pack templating can render it as the string "true"/"false"; normalize
 	// it like offloadEngine so the Go structs never see the string form.
-	flexDevicePassthroughBoolFields = map[string]bool{"enabled": true}
+	flexDevicePassthroughBoolFields = map[string]bool{"enabled": true, "iommuPassthrough": true}
 )
 
 // The alias indirection is the standard custom-unmarshal escape hatch: the

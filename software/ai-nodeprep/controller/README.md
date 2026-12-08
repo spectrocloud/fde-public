@@ -154,6 +154,7 @@ spec:
     enabled: true
     deviceIDs:
       - 10de:2bb5
+    iommuPassthrough: true
 ```
 
 Every PCI function on the node carrying one of the `vendor:device` IDs is a
@@ -175,7 +176,12 @@ Requirements and semantics:
   `Blocked`; the provisioning stage stages the vendor IOMMU parameter plus
   `iommu=pt` in the grub drop-in whenever the feature is on and the IOMMU is
   inactive, so the walk reboots with them before Finalizing. `hostBoot.iommu:
-  off` suppresses the staging, leaving the operator responsible.
+  off` suppresses the vendor parameter, leaving the operator responsible.
+- **`iommuPassthrough`** (default `false`) adds `iommu=pt` to the managed grub
+  parameters even when the IOMMU is already active; it is ignored when
+  `enabled` is false. Like the implicit staging above, it is written during
+  provisioning before the first reboot request, so a fresh node's first boot
+  carries it.
 - **Mutations must be allowed**: `policy.hostMutations: true` and the agent's
   `-host-mutations`.
 - **An ID with no matching function does not block.** The ledger message

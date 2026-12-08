@@ -254,6 +254,14 @@ func grubWantParams(profile *v1alpha1.NodePrepProfile) []string {
 		want = appendUnique(want, "iommu=pt")
 		want = appendUnique(want, "pci=realloc")
 	}
+	// Explicit passthrough IOMMU mode: add iommu=pt even when the IOMMU is
+	// already active (the implicit passthrough block below only stages it
+	// when the IOMMU needs enabling). Gated on the section being enabled, but
+	// not on this node matching a device ID — one profile can cover a
+	// heterogeneous fleet.
+	if dp := profile.Spec.DevicePassthrough; dp.Enabled && dp.IommuPassthrough {
+		want = appendUnique(want, "iommu=pt")
+	}
 	// PCI passthrough needs the IOMMU too (KubeVirt host devices, 1.2.1).
 	// When the running kernel already has an active IOMMU (populated
 	// iommu_groups — some kernels/firmware enable it without an explicit
@@ -726,6 +734,10 @@ func stepAptPackages(a *Agent, np *v1alpha1.NodePrep, profile *v1alpha1.NodePrep
 		}
 	}
 	if len(grubMissing) > 0 {
+		// Staged BEFORE the reboot decision below: a fresh node's first
+		// reboot (the DOCA halt or the grub-change request) must already
+		// carry every managed parameter, including devicePassthrough's
+		// iommu=pt.
 		if err := a.stageGrubDropin(grubWant); err != nil {
 			return v1alpha1.StepFailed, err.Error()
 		}

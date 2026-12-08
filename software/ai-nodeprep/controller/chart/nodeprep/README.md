@@ -116,6 +116,7 @@ A profile without a `selection` block adopts no nodes.
 |---|---|---|---|---|
 | `devicePassthrough.enabled` | Binds every matching PCI function to `vfio-pci` for VM assignment. Requires `driverctl` on the host and an active IOMMU. Disabling does not undo earlier bindings. | Boolean | `false` | No |
 | `devicePassthrough.deviceIDs` | PCI IDs to hand to `vfio-pci`, as `vendor:device` (for example `10de:2bb5`). An ID with no matching function is reported but does not block the walk. | List of strings | `[]` | No |
+| `devicePassthrough.iommuPassthrough` | Adds `iommu=pt` to the managed kernel command line even when the IOMMU is already active. Ignored when `devicePassthrough.enabled` is false. Staged during provisioning, before the first reboot request, so a fresh node's first boot carries it. | Boolean | `false` | No |
 
 ### `rails` — fabric adapters
 
@@ -183,7 +184,7 @@ Reserved: accepted by the schema but not applied yet.
 
 ## Upgrade
 
-- **Upgrading to 1.2.1** adds `spec.devicePassthrough` for PCI passthrough preparation (bind matching devices to `vfio-pci` via `driverctl`), and makes `policy.disableACS` storage-safe: bridges upstream of local NVMe/SCSI devices are never touched, and an unresolvable storage topology blocks the step instead of sweeping. The CRDs are chart templates, so a Helm or Palette upgrade applies the new schema automatically; no manual CRD step is required. Existing profiles and NodePrep ledgers are preserved. Add `driverctl` to `firmware.doca.packages` on profiles that enable passthrough; the IOMMU kernel parameters are staged automatically when needed.
+- **Upgrading to 1.2.1** adds `spec.devicePassthrough` for PCI passthrough preparation (bind matching devices to `vfio-pci` via `driverctl`; `devicePassthrough.iommuPassthrough` optionally adds `iommu=pt` to the first boot), and makes `policy.disableACS` storage-safe: bridges upstream of local NVMe/SCSI devices are never touched, and an unresolvable storage topology blocks the step instead of sweeping. The CRDs are chart templates, so a Helm or Palette upgrade applies the new schema automatically; no manual CRD step is required. Existing profiles and NodePrep ledgers are preserved. Add `driverctl` to `firmware.doca.packages` on profiles that enable passthrough; the IOMMU kernel parameters are staged automatically when needed.
 - **Upgrading to 1.1.0** adds `selection.waitForFipsKernel`. The CRDs are chart templates, so a Helm or Palette upgrade applies the new schema automatically; no manual CRD step is required. Upgrades preserve existing `NodePrep` and `NodePrepProfile` objects and their progress ledgers.
   - Retry behavior also changed: a step now gets 10 counted attempts with a longer exponential backoff, and failures caused by an unavailable Kubernetes API server or a DNS server temporarily failing to respond no longer consume the retry budget.
   - A DNS name that does not resolve (`no such host`, `name or service not known`) is treated as a configuration error and still consumes the budget.

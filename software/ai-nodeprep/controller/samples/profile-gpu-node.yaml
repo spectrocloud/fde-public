@@ -123,3 +123,7 @@ spec:
   #  enabled: true
   #  deviceIDs:
   #    - 10de:2bb5
+  #  # Add iommu=pt to the managed grub parameters even when the IOMMU is
+  #  # already active. Staged during provisioning, before the first reboot,
+  #  # so a fresh node boots with it. Default false.
+  #  iommuPassthrough: true

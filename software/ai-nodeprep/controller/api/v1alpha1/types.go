@@ -154,6 +154,14 @@ type DevicePassthroughSpec struct {
 	// the step message but does not block the walk, so one profile can be
 	// applied to a fleet with heterogeneous hardware.
 	DeviceIDs []string `json:"deviceIDs,omitempty"`
+	// IommuPassthrough adds iommu=pt to the managed kernel command line even
+	// when the running kernel already has an active IOMMU. false/omitted (the
+	// default) leaves the IOMMU mode alone; the agent still stages iommu=pt
+	// automatically when VFs are requested or when passthrough needs an
+	// inactive IOMMU enabled. The parameter is staged with the other grub
+	// parameters during provisioning, before the provisioning stage's first
+	// reboot request, so a fresh node's first boot carries it.
+	IommuPassthrough bool `json:"iommuPassthrough,omitempty"`
 }
 
 // On reports whether passthrough preparation is requested with at least one

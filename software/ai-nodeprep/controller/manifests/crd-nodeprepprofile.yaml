@@ -253,6 +253,19 @@ spec:
                       items:
                         type: string
                         pattern: '^[0-9a-fA-F]{4}:[0-9a-fA-F]{4}$'
+                    iommuPassthrough:
+                      description: >-
+                        Adds iommu=pt to the managed kernel command line even
+                        when the running kernel already has an active IOMMU.
+                        Only applies when enabled is true. false/omitted (the
+                        default) leaves the IOMMU mode alone; the agent still
+                        stages iommu=pt automatically when VFs are requested or
+                        when passthrough needs an inactive IOMMU enabled. The
+                        parameter is staged during provisioning, before the
+                        provisioning stage's first reboot request, so a fresh
+                        node's first boot carries it.
+                      type: boolean
+                      default: false
                 rails:
                   description: Rail assignment by PCI function ("05:00").
                   type: array

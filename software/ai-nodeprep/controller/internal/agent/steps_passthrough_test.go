@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	clientfake "k8s.io/client-go/kubernetes/fake"
+
 	"spectrocloud.com/nodeprep/api/v1alpha1"
 )
 
@@ -299,19 +301,36 @@ func TestGrubWantParamsPassthroughIOMMU(t *testing.T) {
 		DevicePassthrough: v1alpha1.DevicePassthroughSpec{Enabled: true, DeviceIDs: []string{"10de:2bb5"}},
 	}}
 
-	// Active IOMMU: no cmdline change, hence no extra reboot.
+	// Active IOMMU, iommuPassthrough unset (default false): no cmdline change,
+	// hence no extra reboot.
 	iommuGroupsDir = t.TempDir()
 	if err := os.MkdirAll(filepath.Join(iommuGroupsDir, "0"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if got := grubWantParams(p); contains(got, "iommu=pt") {
-		t.Fatalf("active IOMMU must not stage iommu=pt, got %v", got)
+		t.Fatalf("active IOMMU without iommuPassthrough must not stage iommu=pt, got %v", got)
+	}
+
+	// Explicit iommuPassthrough adds iommu=pt even when the IOMMU is active.
+	p.Spec.DevicePassthrough.IommuPassthrough = true
+	if got := grubWantParams(p); !contains(got, "iommu=pt") {
+		t.Fatalf("iommuPassthrough=true must stage iommu=pt on an active IOMMU, got %v", got)
+	}
+
+	// VFs plus the explicit flag must not duplicate iommu=pt.
+	pv := &v1alpha1.NodePrepProfile{Spec: v1alpha1.NodePrepProfileSpec{
+		EastWest:          v1alpha1.EastWestSpec{NumVFs: 4},
+		DevicePassthrough: v1alpha1.DevicePassthroughSpec{Enabled: true, DeviceIDs: []string{"10de:2bb5"}, IommuPassthrough: true},
+	}}
+	if got := grubWantParams(pv); len(got) != len(uniqueStrings(got)) {
+		t.Fatalf("duplicate kernel parameter in %v", got)
 	}
 
 	// Inactive IOMMU: stage iommu=pt (and the vendor parameter when the CPU
 	// vendor is readable — the test host may be arm64, so only iommu=pt is
 	// asserted). Passthrough never asks for pci=realloc.
 	iommuGroupsDir = t.TempDir()
+	p.Spec.DevicePassthrough.IommuPassthrough = false
 	got := grubWantParams(p)
 	if !contains(got, "iommu=pt") {
 		t.Fatalf("inactive IOMMU must stage iommu=pt, got %v", got)
@@ -320,11 +339,40 @@ func TestGrubWantParamsPassthroughIOMMU(t *testing.T) {
 		t.Fatalf("passthrough must not demand pci=realloc, got %v", got)
 	}
 
-	// hostBoot.iommu=off is honoured even when the IOMMU is inactive.
+	// hostBoot.iommu=off suppresses the implicit vendor/IOMMU staging.
 	p.Spec.HostBoot.IOMMU = "off"
 	if got := grubWantParams(p); contains(got, "iommu=pt") {
-		t.Fatalf("hostBoot.iommu=off must suppress passthrough IOMMU staging, got %v", got)
+		t.Fatalf("hostBoot.iommu=off must suppress implicit passthrough IOMMU staging, got %v", got)
 	}
+
+	// ...but an explicit iommuPassthrough is an operator override and still
+	// adds iommu=pt; the vendor parameter stays suppressed by "off".
+	p.Spec.DevicePassthrough.IommuPassthrough = true
+	got = grubWantParams(p)
+	if !contains(got, "iommu=pt") {
+		t.Fatalf("explicit iommuPassthrough must override hostBoot.iommu=off for iommu=pt, got %v", got)
+	}
+	if contains(got, "intel_iommu=on") || contains(got, "amd_iommu=on") {
+		t.Fatalf("hostBoot.iommu=off must still suppress the vendor IOMMU parameter, got %v", got)
+	}
+
+	// The section being disabled gates the explicit option too.
+	p.Spec.DevicePassthrough.Enabled = false
+	if got := grubWantParams(p); contains(got, "iommu=pt") {
+		t.Fatalf("devicePassthrough.enabled=false must not stage iommu=pt, got %v", got)
+	}
+}
+
+func uniqueStrings(list []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, s := range list {
+		if !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 // A driverctl timeout usually means the host driver's remove path is waiting
@@ -339,5 +387,132 @@ func TestDevicePassthroughTimeoutHint(t *testing.T) {
 	state, msg := stepDevicePassthrough(a, &v1alpha1.NodePrep{}, ptProfile("10de:2bb5"))
 	if state != v1alpha1.StepFailed || !strings.Contains(msg, "may still be in use") {
 		t.Fatalf("timeout: got %s %q", state, msg)
+	}
+}
+
+// --- first-reboot staging --------------------------------------------------
+
+func activeIommuGroups(t *testing.T) {
+	t.Helper()
+	old := iommuGroupsDir
+	iommuGroupsDir = t.TempDir()
+	if err := os.MkdirAll(filepath.Join(iommuGroupsDir, "0"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { iommuGroupsDir = old })
+}
+
+func noIommuCmdline(t *testing.T) {
+	t.Helper()
+	f := filepath.Join(t.TempDir(), "cmdline")
+	if err := os.WriteFile(f, []byte("BOOT_IMAGE=/vmlinuz root=/dev/sda1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	old := grubCmdlineFile
+	grubCmdlineFile = f
+	t.Cleanup(func() { grubCmdlineFile = old })
+}
+
+func ptAptAgent(etc string, exec func(env []string, timeout time.Duration, name string, quiet bool, args []string) (string, error)) *Agent {
+	return &Agent{
+		hostMutations: true,
+		hostEtcDir:    func() string { return etc },
+		client:        clientfake.NewSimpleClientset(),
+		execFn:        exec,
+	}
+}
+
+// Default false must not add a grub parameter or a reboot on its own.
+func TestStepAptPackagesIommuPassthroughDefaultOff(t *testing.T) {
+	activeIommuGroups(t)
+	noIommuCmdline(t)
+	etc := t.TempDir()
+	yes := true
+	a := ptAptAgent(etc, func(_ []string, _ time.Duration, name string, _ bool, _ []string) (string, error) {
+		if name == "update-grub" {
+			t.Fatal("no grub change expected with iommuPassthrough=false and an active IOMMU")
+		}
+		return "", nil
+	})
+	profile := &v1alpha1.NodePrepProfile{Spec: v1alpha1.NodePrepProfileSpec{
+		DevicePassthrough: v1alpha1.DevicePassthroughSpec{Enabled: true, DeviceIDs: []string{"10de:2bb5"}},
+		Policy:            v1alpha1.PolicySpec{HostMutations: &yes},
+	}}
+	state, msg := stepAptPackages(a, &v1alpha1.NodePrep{}, profile)
+	if state != v1alpha1.StepDone || !strings.Contains(msg, "skipped") {
+		t.Fatalf("default-off passthrough: got %s %q, want Done/skipped", state, msg)
+	}
+	if len(a.pendingReboot) != 0 {
+		t.Fatalf("default-off passthrough must not request a reboot: %+v", a.pendingReboot)
+	}
+	if _, err := os.Stat(filepath.Join(etc, "default/grub.d/90-nodeprep.cfg")); !os.IsNotExist(err) {
+		t.Fatalf("default-off passthrough must not write the grub dropin (err=%v)", err)
+	}
+}
+
+// A fresh node's first reboot without DOCA packages: the grub dropin carrying
+// iommu=pt must exist when the grub-change reboot is requested.
+func TestStepAptPackagesIommuPassthroughGrubReboot(t *testing.T) {
+	activeIommuGroups(t)
+	noIommuCmdline(t)
+	etc := t.TempDir()
+	yes := true
+	a := ptAptAgent(etc, func(_ []string, _ time.Duration, _ string, _ bool, _ []string) (string, error) {
+		return "", nil
+	})
+	profile := &v1alpha1.NodePrepProfile{Spec: v1alpha1.NodePrepProfileSpec{
+		DevicePassthrough: v1alpha1.DevicePassthroughSpec{Enabled: true, DeviceIDs: []string{"10de:2bb5"}, IommuPassthrough: true},
+		Policy:            v1alpha1.PolicySpec{HostMutations: &yes},
+	}}
+	state, msg := stepAptPackages(a, &v1alpha1.NodePrep{}, profile)
+	if state != v1alpha1.StepDone {
+		t.Fatalf("grub reboot path: got %s %q", state, msg)
+	}
+	dropin, err := os.ReadFile(filepath.Join(etc, "default/grub.d/90-nodeprep.cfg"))
+	if err != nil || !strings.Contains(string(dropin), "iommu=pt") {
+		t.Fatalf("iommu=pt must be staged in the grub dropin (err=%v): %q", err, dropin)
+	}
+	if len(a.pendingReboot) != 1 || a.pendingReboot[0].reason != v1alpha1.RebootGrubChanged {
+		t.Fatalf("want one RebootGrubChanged request, got %+v", a.pendingReboot)
+	}
+	if a.pendingReboot[0].haltNow {
+		t.Fatalf("a grub-only change rides the quiet checkpoint, not halt-now: %+v", a.pendingReboot[0])
+	}
+}
+
+// A fresh node's first reboot WITH DOCA packages is the DOCA halt; the dropin
+// must already be on disk when that request is recorded.
+func TestStepAptPackagesIommuPassthroughDocaReboot(t *testing.T) {
+	activeIommuGroups(t)
+	noIommuCmdline(t)
+	etc := t.TempDir()
+	yes := true
+	a := ptAptAgent(etc, func(_ []string, _ time.Duration, name string, _ bool, _ []string) (string, error) {
+		switch name {
+		case "uname":
+			return "6.2.0-test\n", nil
+		case "dpkg-query", "dpkg", "apt-get", "update-grub":
+			return "", nil
+		}
+		return "", nil
+	})
+	profile := &v1alpha1.NodePrepProfile{Spec: v1alpha1.NodePrepProfileSpec{
+		Firmware:          v1alpha1.FirmwareSource{DOCA: v1alpha1.DOCASource{Packages: []string{"doca-all"}}},
+		DevicePassthrough: v1alpha1.DevicePassthroughSpec{Enabled: true, DeviceIDs: []string{"10de:2bb5"}, IommuPassthrough: true},
+		Policy:            v1alpha1.PolicySpec{HostMutations: &yes},
+	}}
+	state, msg := stepAptPackages(a, &v1alpha1.NodePrep{}, profile)
+	if state != v1alpha1.StepDone {
+		t.Fatalf("DOCA first-reboot path: got %s %q", state, msg)
+	}
+	dropin, err := os.ReadFile(filepath.Join(etc, "default/grub.d/90-nodeprep.cfg"))
+	if err != nil || !strings.Contains(string(dropin), "iommu=pt") {
+		t.Fatalf("iommu=pt must be staged before the DOCA reboot request (err=%v): %q", err, dropin)
+	}
+	if len(a.pendingReboot) != 1 || a.pendingReboot[0].reason != v1alpha1.RebootDocaInstalled {
+		t.Fatalf("want one RebootDocaInstalled request, got %+v", a.pendingReboot)
+	}
+	if !a.pendingReboot[0].haltNow {
+		t.Fatalf("the DOCA install reboot must halt the pass: %+v", a.pendingReboot[0])
 	}
 }
