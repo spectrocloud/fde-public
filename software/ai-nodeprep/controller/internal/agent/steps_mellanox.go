@@ -1333,7 +1333,7 @@ func openibdRestartDecision(statusOut string) string {
 	}
 }
 
-// Storage-facing bridge exclusion (1.2.0 safety fix; see the README section
+// Storage-facing bridge exclusion (1.2.1 safety fix; see the README section
 // "ACS disabling and storage-facing bridges"). Clearing ACS on a PCIe bridge
 // that is an ancestor of a local block device lets translated VT-d DMA land
 // in the wrong host pages under multi-page writeback: the lab reproduced
@@ -1461,7 +1461,7 @@ func parseBDF(s string) (string, bool) {
 // run quiet; the step message is the record: every device ACS was disabled
 // on is named, the benign buckets stay counts.
 //
-// Storage-facing bridges are excluded (1.2.0): clearing ACS on an ancestor
+// Storage-facing bridges are excluded (1.2.1): clearing ACS on an ancestor
 // of a local block device corrupts NVMe/SCSI writes silently under
 // translated VT-d. Their BDFs are skipped before any setpci read or write,
 // and a topology that cannot be certified blocks the step instead of

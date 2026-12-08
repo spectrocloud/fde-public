@@ -2428,7 +2428,7 @@
      <code>pool-13</code> survived the identical sequence.</p>
 </div>
 
-<h2><span class="no">§7</span>1.2.0 — PCI device passthrough preparation (live)</h2>
+<h2><span class="no">§7</span>1.2.1 — PCI device passthrough preparation (live)</h2>
 <p><b>Feature:</b> <code>spec.devicePassthrough { enabled, deviceIDs[] }</code> hands every PCI function
    whose <code>vendor:device</code> ID is listed to <code>vfio-pci</code>. The <code>devicePassthrough</code>
    Finalizing step (critical, boot-verified) runs <code>driverctl set-override &lt;pci&gt; vfio-pci</code>,
@@ -2462,7 +2462,7 @@
      exclude passthrough nodes from its driver/exporter workloads or stop them before the walk reaches
      Finalizing.</p>
 </div>
-<h2><span class="no">§8</span>1.2.0 — ACS storage-bridge safety (live)</h2>
+<h2><span class="no">§8</span>1.2.1 — ACS storage-bridge safety (live)</h2>
 <p><b>Fix:</b> <code>stepDisableACS</code> no longer sweeps every PCI function that exposes ACS.
    <code>storageBridgeBDFs()</code> resolves every local NVMe controller
    (<code>/sys/class/nvme</code>) and SCSI/SATA disk (<code>/sys/block/sd*</code>) to its PCI path
@@ -2496,7 +2496,7 @@
 <footer>
   NP-COV-001 · generated from live cluster evidence (NodePrep ledger, Kubernetes events, agent pod logs,
   host journal) · nodes bm-a-rtx6k-7 / bm-a-rtx6k-6, bl-r1-c2-02 / bl-r1-c2-04; run 3: bl-r1-c2-05 /
-  bl-r1-c2-06, vm-cp-pool-13 / -15 / -14; 1.2.0: bm-a-rtx6k-2 (maas-adr-211) · controller/agent 0.1.10 → 1.2.0 · sibling document to
+  bl-r1-c2-06, vm-cp-pool-13 / -15 / -14; 1.2.1: bm-a-rtx6k-2 (maas-adr-211) · controller/agent 0.1.10 → 1.2.1 · sibling document to
   design/nodeprep-controller-design.html (NP-CTRL-001)
 </footer>
 

@@ -72,7 +72,7 @@ Real, exercised end-to-end:
 - **Step ledger**: every step carries state/attempts/message; 10 failed
   attempts → phase Failed (recoverable with the
   `nodeprep.spectrocloud.com/resume` annotation).
-- **PCI passthrough (1.2.0)**: `spec.devicePassthrough` binds every PCI
+- **PCI passthrough (1.2.1)**: `spec.devicePassthrough` binds every PCI
   function whose `vendor:device` ID is configured to `vfio-pci` through
   `driverctl`, persisting the override across boots. Live-verified on two
   NVIDIA `10de:2bb5` functions (see above).
@@ -143,7 +143,7 @@ ordering, so the PFC/ECN work lands on the PF before OVS's PMD takes it
 over. OVS absence (no `ovs-vsctl`, no `openvswitch-switch` unit) reports
 Blocked with the remedy rather than half-configuring.
 
-## PCI device passthrough (1.2.0)
+## PCI device passthrough (1.2.1)
 
 `spec.devicePassthrough` prepares PCI functions for userspace assignment
 (KubeVirt host devices) by moving them from their host driver to `vfio-pci`:
@@ -280,7 +280,7 @@ error; that is not a failure and must not block the step.
 
 ### Implementation checklist
 
-> **Implemented in 1.2.0.** `storageBridgeBDFs()` and the fail-closed
+> **Implemented in 1.2.1.** `storageBridgeBDFs()` and the fail-closed
 > preconditions live in `internal/agent/steps_mellanox.go`; the sweep skips
 > the derived BDFs before any `setpci` read or write, and the ledger names
 > them. The optional allowlist in step 6 is *not* implemented — the storage
@@ -333,7 +333,7 @@ error; that is not a failure and must not block the step.
 - A failure signature to look for: whole `0xFF`/`0x00` pages in the 1 + 16
   pages-at-64-KiB pattern, or `sc 0x4` on 256-block writes.
 
-#### Live validation (1.2.0, maas-adr-211 / `bm-a-rtx6k-2`)
+#### Live validation (1.2.1, maas-adr-211 / `bm-a-rtx6k-2`)
 
 Same topology as the lab node: `nvme0` behind `0000:3d:06.0`, `nvme1` behind
 `0001:89:04.0`, `nvme2` behind `0001:89:02.0`, `nvme3` behind

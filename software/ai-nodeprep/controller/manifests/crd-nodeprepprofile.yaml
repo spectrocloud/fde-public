@@ -226,7 +226,7 @@ spec:
                       type: boolean
                 devicePassthrough:
                   description: >-
-                    PCI device passthrough preparation (1.2.0): matching PCI
+                    PCI device passthrough preparation (1.2.1): matching PCI
                     functions are unbound from their current driver and bound to
                     vfio-pci through driverctl, which makes the binding persistent
                     across reboots. Requires IOMMU; when it is not active the

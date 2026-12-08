@@ -2004,7 +2004,7 @@ func TestMlxconfigSkipLinesLogOnce(t *testing.T) {
 	}
 }
 
-// --- ACS storage exclusion (1.2.0) ----------------------------------------
+// --- ACS storage exclusion (1.2.1) ----------------------------------------
 
 // acsTestEnv points the storage sysfs roots and the host tool root at temp
 // dirs and installs a fake setpci.

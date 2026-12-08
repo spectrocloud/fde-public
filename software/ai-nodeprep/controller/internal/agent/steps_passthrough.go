@@ -12,7 +12,7 @@ import (
 	"spectrocloud.com/nodeprep/api/v1alpha1"
 )
 
-// PCI device passthrough preparation (1.2.0, NP-CTRL-001 §5.1 step DAG).
+// PCI device passthrough preparation (1.2.1, NP-CTRL-001 §5.1 step DAG).
 //
 // spec.devicePassthrough selects PCI functions by vendor:device ID (e.g.
 // 10de:2bb5) and hands them to the vfio-pci driver so they can be assigned

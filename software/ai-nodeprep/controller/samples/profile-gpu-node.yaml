@@ -105,7 +105,7 @@ spec:
   nfsRdma:
     enabled: false
 
-  # PCI device passthrough preparation (1.2.0): every PCI function carrying
+  # PCI device passthrough preparation (1.2.1): every PCI function carrying
   # one of these vendor:device IDs is unbound from its host driver and bound
   # to vfio-pci through driverctl. driverctl persists the override in
   # /etc/driverctl.d and its udev rule replays it at every boot.

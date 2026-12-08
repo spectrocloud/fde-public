@@ -78,7 +78,7 @@ var stepDefs = []stepDef{
 	{name: "disableACS", stage: v1alpha1.PhaseFinalizing, critical: true, run: stepDisableACS},
 	// Passthrough preparation runs after the hardware-configuration steps so
 	// a device that is also a firmware/rail target is fully configured before
-	// its host driver goes away (1.2.0).
+	// its host driver goes away (1.2.1).
 	{name: "devicePassthrough", stage: v1alpha1.PhaseFinalizing, critical: true, run: stepDevicePassthrough},
 	{name: "kubeletState", stage: v1alpha1.PhaseFinalizing, run: stepKubeletState},
 	{name: "nfsRdma", stage: v1alpha1.PhaseFinalizing, run: stepNfsRdma},
@@ -254,7 +254,7 @@ func grubWantParams(profile *v1alpha1.NodePrepProfile) []string {
 		want = appendUnique(want, "iommu=pt")
 		want = appendUnique(want, "pci=realloc")
 	}
-	// PCI passthrough needs the IOMMU too (KubeVirt host devices, 1.2.0).
+	// PCI passthrough needs the IOMMU too (KubeVirt host devices, 1.2.1).
 	// When the running kernel already has an active IOMMU (populated
 	// iommu_groups — some kernels/firmware enable it without an explicit
 	// cmdline parameter), no cmdline change is staged and the walk does not

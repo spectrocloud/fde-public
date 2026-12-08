@@ -35,6 +35,11 @@ RDMA namespace mode and SR-IOV tuned consistently.
   controller, leave `eastWest.manageOVS=false` (the default). NodePrep still
   applies the five switchdev `other_config` parameters the datapath requires,
   but does not manage OVS services, the database, bridges or PF attachment.
+- For PCI passthrough preparation (`spec.devicePassthrough`), `driverctl` must
+  be part of `firmware.doca.packages` and the host IOMMU must be enabled. The
+  agent binds every matching `vendor:device` function to `vfio-pci` and
+  persists the override; when the IOMMU is inactive the provisioning stage
+  stages the kernel parameters and reboots first.
 
 
 ## Parameters
@@ -178,7 +183,7 @@ Reserved: accepted by the schema but not applied yet.
 
 ## Upgrade
 
-- **Upgrading to 1.2.0** adds `spec.devicePassthrough` for PCI passthrough preparation (bind matching devices to `vfio-pci` via `driverctl`). The CRDs are chart templates, so a Helm or Palette upgrade applies the new schema automatically; no manual CRD step is required. Existing profiles and NodePrep ledgers are preserved. Add `driverctl` to `firmware.doca.packages` on profiles that enable the feature; the IOMMU kernel parameters are staged automatically when needed.
+- **Upgrading to 1.2.1** adds `spec.devicePassthrough` for PCI passthrough preparation (bind matching devices to `vfio-pci` via `driverctl`), and makes `policy.disableACS` storage-safe: bridges upstream of local NVMe/SCSI devices are never touched, and an unresolvable storage topology blocks the step instead of sweeping. The CRDs are chart templates, so a Helm or Palette upgrade applies the new schema automatically; no manual CRD step is required. Existing profiles and NodePrep ledgers are preserved. Add `driverctl` to `firmware.doca.packages` on profiles that enable passthrough; the IOMMU kernel parameters are staged automatically when needed.
 - **Upgrading to 1.1.0** adds `selection.waitForFipsKernel`. The CRDs are chart templates, so a Helm or Palette upgrade applies the new schema automatically; no manual CRD step is required. Upgrades preserve existing `NodePrep` and `NodePrepProfile` objects and their progress ledgers.
   - Retry behavior also changed: a step now gets 10 counted attempts with a longer exponential backoff, and failures caused by an unavailable Kubernetes API server or a DNS server temporarily failing to respond no longer consume the retry budget.
   - A DNS name that does not resolve (`no such host`, `name or service not known`) is treated as a configuration error and still consumes the budget.
@@ -281,4 +286,4 @@ spec:
 
 ## References
 
-- [NodePrep pack source](https://github.com/spectrocloud/fde-public/tree/main/software/ai-nodeprep/pack/ai-nodeprep-1.1.0)
+- [NodePrep pack source](https://github.com/spectrocloud/fde-public/tree/main/software/ai-nodeprep/pack/ai-nodeprep-1.2.1)

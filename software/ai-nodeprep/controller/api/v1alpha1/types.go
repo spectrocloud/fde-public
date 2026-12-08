@@ -143,7 +143,7 @@ type NodePrepProfileSpec struct {
 }
 
 // DevicePassthroughSpec selects PCI functions by vendor:device ID for
-// vfio-pci passthrough preparation (1.2.0).
+// vfio-pci passthrough preparation (1.2.1).
 type DevicePassthroughSpec struct {
 	// Enabled gates the feature. false/omitted (the default) leaves every
 	// device untouched, including ones a previous profile bound to vfio-pci.
