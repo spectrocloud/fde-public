@@ -135,6 +135,39 @@ type NodePrepProfileSpec struct {
 	DPUBMC       DPUBMCSpec       `json:"dpuBMC,omitempty"`
 	NFSRDMA      NFSRDMASpec      `json:"nfsRdma,omitempty"`
 	ControlPlane ControlPlaneSpec `json:"controlPlane,omitempty"`
+	// DevicePassthrough prepares PCI functions for userspace assignment
+	// (KubeVirt host devices): matching functions are unbound from their
+	// current driver and bound to vfio-pci through driverctl, which persists
+	// the choice across reboots. Omitted or enabled=false: nothing is done.
+	DevicePassthrough DevicePassthroughSpec `json:"devicePassthrough,omitempty"`
+}
+
+// DevicePassthroughSpec selects PCI functions by vendor:device ID for
+// vfio-pci passthrough preparation (1.2.1).
+type DevicePassthroughSpec struct {
+	// Enabled gates the feature. false/omitted (the default) leaves every
+	// device untouched, including ones a previous profile bound to vfio-pci.
+	Enabled bool `json:"enabled,omitempty"`
+	// DeviceIDs lists the PCI IDs to hand to vfio-pci, in vendor:device
+	// form (e.g. 10de:2bb5). Every function on the node carrying one of
+	// these IDs is a target; an ID with no matching function is reported in
+	// the step message but does not block the walk, so one profile can be
+	// applied to a fleet with heterogeneous hardware.
+	DeviceIDs []string `json:"deviceIDs,omitempty"`
+	// IommuPassthrough adds iommu=pt to the managed kernel command line even
+	// when the running kernel already has an active IOMMU. false/omitted (the
+	// default) leaves the IOMMU mode alone; the agent still stages iommu=pt
+	// automatically when VFs are requested or when passthrough needs an
+	// inactive IOMMU enabled. The parameter is staged with the other grub
+	// parameters during provisioning, before the provisioning stage's first
+	// reboot request, so a fresh node's first boot carries it.
+	IommuPassthrough bool `json:"iommuPassthrough,omitempty"`
+}
+
+// On reports whether passthrough preparation is requested with at least one
+// device ID. The zero value (section omitted) is off.
+func (d DevicePassthroughSpec) On() bool {
+	return d.Enabled && len(d.DeviceIDs) > 0
 }
 
 // SelectionSpec picks the node set a profile claims. Mode labelSelector

@@ -1333,12 +1333,139 @@ func openibdRestartDecision(statusOut string) string {
 	}
 }
 
+// Storage-facing bridge exclusion (1.2.1 safety fix; see the README section
+// "ACS disabling and storage-facing bridges"). Clearing ACS on a PCIe bridge
+// that is an ancestor of a local block device lets translated VT-d DMA land
+// in the wrong host pages under multi-page writeback: the lab reproduced
+// silent NVMe corruption with 128 KiB writes. The ACS sweep must therefore
+// never touch those bridges.
+//
+// The exclusion set is derived from the block devices' resolved sysfs paths,
+// never from /sys/block/nvme*n1/device (under NVMe multipath that link points
+// at the virtual nvme-subsystem, not the PCI function).
+const (
+	defaultSysClassNVMeRoot = "/sys/class/nvme"
+	defaultSysBlockRoot     = "/sys/block"
+)
+
+var (
+	// Test seams, following the sysClassNetRoot pattern: the unit
+	// environment has no host PCI topology.
+	sysClassNVMeRoot = defaultSysClassNVMeRoot
+	sysBlockRoot     = defaultSysBlockRoot
+)
+
+var (
+	nvmeControllerRe = regexp.MustCompile(`^nvme\d+$`)
+	pciBDFRe         = regexp.MustCompile(`(?i)[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]`)
+)
+
+// storageBridgeScan is the derived storage exclusion set plus the evidence
+// that lets the caller fail closed: PCI-backed local block devices with no
+// upstream bridge, or any device whose path could not be resolved, means the
+// topology is not certifiable and the sweep must not run.
+type storageBridgeScan struct {
+	// bridges holds the canonical BDFs upstream of a local block device's
+	// endpoint. They keep their ACS capability.
+	bridges map[string]struct{}
+	// localDevices counts PCI-backed local block controllers/disks.
+	localDevices int
+	// unresolved names block-device entries whose device link is missing or
+	// cannot be resolved.
+	unresolved []string
+}
+
+// storageBridgeBDFs derives the storage-facing bridges from the host sysfs
+// tree: NVMe controllers through /sys/class/nvme (each controller's device
+// link resolves to its PCI function), SCSI/SATA/SAS disks through
+// /sys/block/sd*. dm-*, md*, loop*, zram* and ram* are virtual and
+// deliberately ignored; their physical devices are covered by the controller
+// entries. A fabric controller (NVMe-oF) resolves to a virtual path with no
+// PCI components — treated as "no local bridges", not an error.
+func storageBridgeBDFs() (storageBridgeScan, error) {
+	scan := storageBridgeScan{bridges: map[string]struct{}{}}
+
+	nvme, err := os.ReadDir(sysClassNVMeRoot)
+	if err != nil && !os.IsNotExist(err) {
+		return scan, fmt.Errorf("read %s: %w", sysClassNVMeRoot, err)
+	}
+	for _, e := range nvme {
+		if !nvmeControllerRe.MatchString(e.Name()) {
+			continue
+		}
+		scan.addBlockDevice(filepath.Join(sysClassNVMeRoot, e.Name(), "device"), e.Name())
+	}
+
+	block, err := os.ReadDir(sysBlockRoot)
+	if err != nil && !os.IsNotExist(err) {
+		return scan, fmt.Errorf("read %s: %w", sysBlockRoot, err)
+	}
+	for _, e := range block {
+		if !strings.HasPrefix(e.Name(), "sd") {
+			continue
+		}
+		scan.addBlockDevice(filepath.Join(sysBlockRoot, e.Name(), "device"), e.Name())
+	}
+	return scan, nil
+}
+
+// addBlockDevice resolves one block device's device link and records every
+// PCI component above its endpoint. The endpoint itself is the NVMe/SCSI
+// controller; the components before it are the bridges that must keep ACS.
+func (s *storageBridgeScan) addBlockDevice(link, name string) {
+	if _, err := os.Lstat(link); err != nil {
+		// NVMe controllers and sd* disks normally carry this link. Missing
+		// is a topology we cannot certify — fail closed rather than sweep.
+		s.unresolved = append(s.unresolved, name)
+		return
+	}
+	resolved, err := filepath.EvalSymlinks(link)
+	if err != nil {
+		s.unresolved = append(s.unresolved, name)
+		return
+	}
+	components := pciBDFRe.FindAllString(resolved, -1)
+	if len(components) == 0 {
+		return // virtual/fabric path: no local PCI bridges
+	}
+	s.localDevices++
+	for _, bdf := range components[:len(components)-1] {
+		s.bridges[canonicalBDF(bdf)] = struct{}{}
+	}
+}
+
+// canonicalBDF normalizes a PCI address to domain:bus:device.function,
+// accepting the domain-less "3d:06.0" spelling older lspci builds print.
+func canonicalBDF(bdf string) string {
+	bdf = strings.ToLower(strings.TrimSpace(bdf))
+	if strings.Count(bdf, ":") == 1 {
+		return "0000:" + bdf
+	}
+	return bdf
+}
+
+// parseBDF canonicalizes an lspci first field and rejects anything that is
+// not a full PCI address.
+func parseBDF(s string) (string, bool) {
+	bdf := canonicalBDF(s)
+	if !pciBDFRe.MatchString(bdf) {
+		return "", false
+	}
+	return bdf, true
+}
+
 // stepDisableACS implements fn_disable_acs: clear the ACS Control Register
 // on every PCI device that exposes an ACS capability, with a readback
 // verify. Runtime-only (resets on reboot) — bootVerify re-runs the step,
 // matching the bash at-boot re-run. The enumeration and all setpci traffic
 // run quiet; the step message is the record: every device ACS was disabled
 // on is named, the benign buckets stay counts.
+//
+// Storage-facing bridges are excluded (1.2.1): clearing ACS on an ancestor
+// of a local block device corrupts NVMe/SCSI writes silently under
+// translated VT-d. Their BDFs are skipped before any setpci read or write,
+// and a topology that cannot be certified blocks the step instead of
+// falling back to a blanket sweep.
 func stepDisableACS(a *Agent, np *v1alpha1.NodePrep, profile *v1alpha1.NodePrepProfile) (v1alpha1.StepState, string) {
 	if !profile.Spec.Policy.DisableACS {
 		return v1alpha1.StepDone, "skipped by policy (disableACS=false)"
@@ -1359,13 +1486,39 @@ func stepDisableACS(a *Agent, np *v1alpha1.NodePrep, profile *v1alpha1.NodePrepP
 	if err != nil {
 		return v1alpha1.StepFailed, fmt.Sprintf("lspci: %v", err)
 	}
-	var disabled, already, noACS, failed []string
+	// Derive the storage exclusion set before the sweep. Fail closed: a
+	// topology we cannot certify must not fall back to a blanket sweep —
+	// that blanket sweep is exactly the silent-corruption path this guards.
+	storage, err := storageBridgeBDFs()
+	if err != nil {
+		return v1alpha1.StepBlocked, fmt.Sprintf("cannot enumerate local block devices (%v); refusing to disable ACS without a verified storage exclusion set", err)
+	}
+	if len(storage.unresolved) > 0 {
+		return v1alpha1.StepBlocked, fmt.Sprintf(
+			"cannot resolve the PCI path of local block device(s) %s; refusing to disable ACS without a verified storage exclusion set",
+			strings.Join(storage.unresolved, ", "))
+	}
+	if storage.localDevices > 0 && len(storage.bridges) == 0 {
+		return v1alpha1.StepBlocked, fmt.Sprintf(
+			"found %d local PCI-backed block device(s) but no upstream bridge in their paths; refusing to disable ACS without a verified storage exclusion set (resolve the topology or set disableACS=false)",
+			storage.localDevices)
+	}
+	var disabled, already, noACS, skippedStorage, failed []string
 	for _, ln := range strings.Split(out, "\n") {
 		fields := strings.Fields(ln)
 		if len(fields) == 0 {
 			continue
 		}
-		bdf := fields[0]
+		bdf, ok := parseBDF(fields[0])
+		if !ok {
+			continue
+		}
+		// Never read or write a storage-facing bridge: it must keep its ACS
+		// capability for the lifetime of the boot.
+		if _, protect := storage.bridges[bdf]; protect {
+			skippedStorage = append(skippedStorage, bdf)
+			continue
+		}
 		val, err := a.setpciACS(bdf, "")
 		if err != nil {
 			noACS = append(noACS, bdf) // bash: "does not support ACS, skipping"
@@ -1389,20 +1542,28 @@ func stepDisableACS(a *Agent, np *v1alpha1.NodePrep, profile *v1alpha1.NodePrepP
 	if len(failed) > 0 {
 		return v1alpha1.StepFailed, "ACS disable failures: " + strings.Join(failed, "; ")
 	}
-	return v1alpha1.StepDone, acsSummary(disabled, already, noACS)
+	return v1alpha1.StepDone, acsSummary(disabled, already, noACS, skippedStorage)
 }
 
 // acsSummary renders the disableACS step message. The devices ACS was
 // actually disabled on are listed by address — that list is the step's
 // mutation record, in the operator-facing form ("disabled ACS on: ff:0f.0,
 // ff:1d.0 …"); already-clear and no-capability devices are counts, they
-// would bury the list.
-func acsSummary(disabled, already, noACS []string) string {
+// would bury the list. Storage-facing bridges are named explicitly: their
+// exclusion is the safety property, and a count could hide which bridge was
+// left alone.
+func acsSummary(disabled, already, noACS, skippedStorage []string) string {
+	var msg string
 	if len(disabled) == 0 {
-		return fmt.Sprintf("no ACS changes: %d already clear, %d without ACS capability", len(already), len(noACS))
+		msg = fmt.Sprintf("no ACS changes: %d already clear, %d without ACS capability", len(already), len(noACS))
+	} else {
+		msg = fmt.Sprintf("disabled ACS on: %s (%d already clear, %d without ACS capability)",
+			strings.Join(disabled, ", "), len(already), len(noACS))
 	}
-	return fmt.Sprintf("disabled ACS on: %s (%d already clear, %d without ACS capability)",
-		strings.Join(disabled, ", "), len(already), len(noACS))
+	if len(skippedStorage) > 0 {
+		msg += "; left ACS enabled on storage-facing bridges: " + strings.Join(skippedStorage, ", ")
+	}
+	return msg
 }
 
 // stepBFBFlash gates the BFB flash on hardware that may actually be flashed:

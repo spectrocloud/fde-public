@@ -224,6 +224,48 @@ spec:
                         sf/smf normalize to true, none to false) in stored objects or
                         pack-templated form; the controller normalizes those on decode.
                       type: boolean
+                devicePassthrough:
+                  description: >-
+                    PCI device passthrough preparation (1.2.1): matching PCI
+                    functions are unbound from their current driver and bound to
+                    vfio-pci through driverctl, which makes the binding persistent
+                    across reboots. Requires IOMMU; when it is not active the
+                    provisioning stage stages the kernel parameters and the walk
+                    reboots before this preparation runs. Omitted or enabled=false
+                    (the default) leaves every device untouched.
+                  type: object
+                  properties:
+                    enabled:
+                      description: >-
+                        Gates passthrough preparation. false/omitted (the default)
+                        performs no driver changes and does not undo bindings made
+                        by an earlier profile.
+                      type: boolean
+                      default: false
+                    deviceIDs:
+                      description: >-
+                        PCI vendor:device IDs to hand to vfio-pci, e.g.
+                        "10de:2bb5". Every function on the node carrying one of
+                        these IDs is a target. An ID with no matching function is
+                        reported but does not block the walk, so one profile can
+                        be applied to a fleet with heterogeneous hardware.
+                      type: array
+                      items:
+                        type: string
+                        pattern: '^[0-9a-fA-F]{4}:[0-9a-fA-F]{4}$'
+                    iommuPassthrough:
+                      description: >-
+                        Adds iommu=pt to the managed kernel command line even
+                        when the running kernel already has an active IOMMU.
+                        Only applies when enabled is true. false/omitted (the
+                        default) leaves the IOMMU mode alone; the agent still
+                        stages iommu=pt automatically when VFs are requested or
+                        when passthrough needs an inactive IOMMU enabled. The
+                        parameter is staged during provisioning, before the
+                        provisioning stage's first reboot request, so a fresh
+                        node's first boot carries it.
+                      type: boolean
+                      default: false
                 rails:
                   description: Rail assignment by PCI function ("05:00").
                   type: array
@@ -286,6 +328,14 @@ spec:
                     controlDPU:
                       type: boolean
                     disableACS:
+                      description: >-
+                        Clears the PCIe ACS Control Register on PCI functions
+                        for peer-to-peer traffic (GPU/GPU, GPU/NIC). Bridges
+                        upstream of a local block device (NVMe, SCSI/SATA) are
+                        never touched: clearing ACS there causes silent storage
+                        corruption under translated VT-d. If the storage
+                        topology cannot be resolved the step blocks instead of
+                        sweeping.
                       type: boolean
                     maxConcurrentFlashes:
                       description: Fleet flash window; 0 = unlimited.

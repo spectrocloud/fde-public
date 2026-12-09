@@ -794,13 +794,19 @@ func TestRailVFNetdevsGating(t *testing.T) {
 }
 
 func TestAcsSummary(t *testing.T) {
-	got := acsSummary([]string{"ff:0f.0", "ff:1d.0"}, []string{"ff:10.0", "ff:11.0", "ff:1e.0"}, nil)
+	got := acsSummary([]string{"ff:0f.0", "ff:1d.0"}, []string{"ff:10.0", "ff:11.0", "ff:1e.0"}, nil, nil)
 	want := "disabled ACS on: ff:0f.0, ff:1d.0 (3 already clear, 0 without ACS capability)"
 	if got != want {
 		t.Fatalf("acsSummary:\n%s\nwant\n%s", got, want)
 	}
-	if got := acsSummary(nil, []string{"a", "b"}, []string{"c", "d", "e"}); got != "no ACS changes: 2 already clear, 3 without ACS capability" {
+	if got := acsSummary(nil, []string{"a", "b"}, []string{"c", "d", "e"}, nil); got != "no ACS changes: 2 already clear, 3 without ACS capability" {
 		t.Fatalf("steady-state summary = %q", got)
+	}
+	// The storage exclusion is a safety property: name the bridges, never
+	// bury them in a count.
+	if got := acsSummary(nil, nil, nil, []string{"0000:3d:06.0", "0001:89:04.0"}); got !=
+		"no ACS changes: 0 already clear, 0 without ACS capability; left ACS enabled on storage-facing bridges: 0000:3d:06.0, 0001:89:04.0" {
+		t.Fatalf("storage exclusion summary = %q", got)
 	}
 }
 
@@ -1995,5 +2001,244 @@ func TestMlxconfigSkipLinesLogOnce(t *testing.T) {
 		if n := strings.Count(out, line); n != 1 {
 			t.Fatalf("%q logged %d times across two cycles, want exactly 1:\n%s", line, n, out)
 		}
+	}
+}
+
+// --- ACS storage exclusion (1.2.1) ----------------------------------------
+
+// acsTestEnv points the storage sysfs roots and the host tool root at temp
+// dirs and installs a fake setpci.
+func acsTestEnv(t *testing.T) (nvmeRoot, blockRoot, tools string) {
+	t.Helper()
+	nvmeRoot, blockRoot, tools = t.TempDir(), t.TempDir(), t.TempDir()
+	oldNVMe, oldBlock, oldTools := sysClassNVMeRoot, sysBlockRoot, hostToolRoot
+	sysClassNVMeRoot, sysBlockRoot, hostToolRoot = nvmeRoot, blockRoot, tools
+	t.Cleanup(func() { sysClassNVMeRoot, sysBlockRoot, hostToolRoot = oldNVMe, oldBlock, oldTools })
+	if err := os.MkdirAll(filepath.Join(tools, "usr/bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tools, "usr/bin/setpci"), []byte("#!/bin/sh\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return nvmeRoot, blockRoot, tools
+}
+
+func mkSysPath(t *testing.T, root string, parts ...string) string {
+	t.Helper()
+	p := filepath.Join(append([]string{root}, parts...)...)
+	if err := os.MkdirAll(p, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func linkBlockDevice(t *testing.T, classDir, name, target string) {
+	t.Helper()
+	base := filepath.Join(classDir, name)
+	if err := os.MkdirAll(base, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(base, "device")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCanonicalBDF(t *testing.T) {
+	cases := map[string]string{
+		"3d:06.0":        "0000:3d:06.0",
+		"0000:3d:06.0":   "0000:3d:06.0",
+		"0001:89:04.0":   "0001:89:04.0",
+		" 0001:89:04.0 ": "0001:89:04.0",
+	}
+	for in, want := range cases {
+		if got := canonicalBDF(in); got != want {
+			t.Errorf("canonicalBDF(%q) = %q, want %q", in, got, want)
+		}
+	}
+	if _, ok := parseBDF("garbage"); ok {
+		t.Fatal("parseBDF must reject a non-BDF")
+	}
+	if got, ok := parseBDF("3d:06.0"); !ok || got != "0000:3d:06.0" {
+		t.Fatalf("parseBDF(domain-less) = %q,%v", got, ok)
+	}
+}
+
+// storageBridgeBDFs derives every PCI component above a local block device's
+// endpoint: NVMe controllers, SCSI disks, both PCI domains. Virtual entries
+// (dm-*, loop*, nvme-subsystem) and fabric paths contribute no bridges, and a
+// missing device link is reported as unresolved.
+func TestStorageBridgeBDFs(t *testing.T) {
+	nvmeRoot, blockRoot, _ := acsTestEnv(t)
+	devices := t.TempDir()
+
+	linkBlockDevice(t, nvmeRoot, "nvme0", mkSysPath(t, devices, "pci0000:3d", "0000:3d:06.0", "0000:3e:00.0"))
+	linkBlockDevice(t, nvmeRoot, "nvme1", mkSysPath(t, devices, "pci0001:89", "0001:89:04.0", "0001:8b:00.0"))
+	linkBlockDevice(t, nvmeRoot, "nvme2", mkSysPath(t, devices, "virtual", "nvme-subsystem", "nvme-subsys0"))
+	if err := os.MkdirAll(filepath.Join(nvmeRoot, "nvme3"), 0o755); err != nil { // missing device link
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(nvmeRoot, "nvme-subsystem0"), 0o755); err != nil { // not a controller
+		t.Fatal(err)
+	}
+
+	linkBlockDevice(t, blockRoot, "sda", mkSysPath(t, devices, "pci0000:00", "0000:00:01.1", "0000:00:17.0"))
+	linkBlockDevice(t, blockRoot, "sdb", mkSysPath(t, devices, "pci0001:00", "0001:00:01.1", "0001:00:17.0"))
+	linkBlockDevice(t, blockRoot, "dm-0", mkSysPath(t, devices, "virtual", "block", "dm-0"))
+	linkBlockDevice(t, blockRoot, "loop0", mkSysPath(t, devices, "virtual", "block", "loop0"))
+
+	scan, err := storageBridgeBDFs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"0000:3d:06.0", "0001:89:04.0", "0000:00:01.1", "0001:00:01.1"} {
+		if _, ok := scan.bridges[want]; !ok {
+			t.Errorf("bridge %s missing from %v", want, scan.bridges)
+		}
+	}
+	for _, not := range []string{"0000:3e:00.0", "0001:8b:00.0", "0000:00:17.0", "0001:00:17.0"} {
+		if _, ok := scan.bridges[not]; ok {
+			t.Errorf("endpoint %s must not be in the bridge set", not)
+		}
+	}
+	if scan.localDevices != 4 {
+		t.Errorf("localDevices = %d, want 4 (nvme0, nvme1, sda, sdb)", scan.localDevices)
+	}
+	if !slices.Contains(scan.unresolved, "nvme3") {
+		t.Errorf("missing device link must be unresolved, got %v", scan.unresolved)
+	}
+}
+
+// The sweep must never touch a storage-facing bridge, and the ledger must
+// name it. Everything else keeps the existing read/write/readback behavior.
+func TestStepDisableACSSkipsStorageBridges(t *testing.T) {
+	nvmeRoot, _, _ := acsTestEnv(t)
+	devices := t.TempDir()
+	linkBlockDevice(t, nvmeRoot, "nvme0", mkSysPath(t, devices, "pci0000:3d", "0000:3d:06.0", "0000:3e:00.0"))
+
+	var setpciCalls []string
+	written := map[string]bool{}
+	a := &Agent{hostMutations: true, execFn: func(_ []string, _ time.Duration, name string, _ bool, args []string) (string, error) {
+		switch name {
+		case "lspci":
+			return strings.Join([]string{
+				"0000:3d:06.0 PCI bridge: Intel Corporation ...",
+				"0000:3e:00.0 Non-Volatile memory controller: ...",
+				"0000:af:02.0 PCI bridge: Intel Corporation ...",
+				"0000:b1:00.0 PCI bridge: Intel Corporation ...",
+			}, "\n"), nil
+		case "setpci":
+			bdf := ""
+			for i, arg := range args {
+				if arg == "-s" && i+1 < len(args) {
+					bdf = args[i+1]
+				}
+			}
+			setpciCalls = append(setpciCalls, bdf)
+			if strings.HasSuffix(args[len(args)-1], "=0000") {
+				written[bdf] = true
+				return "001d\n", nil
+			}
+			if written[bdf] {
+				return "0000\n", nil
+			}
+			return "001d\n", nil
+		}
+		return "", fmt.Errorf("unexpected exec %s %v", name, args)
+	}}
+	profile := profileForTest(9000, "legacy", true)
+	profile.Spec.Policy.DisableACS = true
+
+	state, msg := stepDisableACS(a, nil, profile)
+	if state != v1alpha1.StepDone {
+		t.Fatalf("step: %s %q", state, msg)
+	}
+	for _, call := range setpciCalls {
+		if call == "0000:3d:06.0" {
+			t.Fatalf("storage-facing bridge was read or written: calls %v", setpciCalls)
+		}
+	}
+	if !strings.Contains(msg, "left ACS enabled on storage-facing bridges: 0000:3d:06.0") {
+		t.Fatalf("ledger must name the protected bridge: %q", msg)
+	}
+	if !strings.Contains(msg, "disabled ACS on: 0000:3e:00.0, 0000:af:02.0, 0000:b1:00.0") {
+		t.Fatalf("disabled list wrong: %q", msg)
+	}
+}
+
+// A block device whose device link cannot be resolved fails the step closed:
+// a partial exclusion set must never license a sweep.
+func TestStepDisableACSBlocksOnUnresolvedTopology(t *testing.T) {
+	nvmeRoot, _, _ := acsTestEnv(t)
+	if err := os.MkdirAll(filepath.Join(nvmeRoot, "nvme0"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	a := &Agent{hostMutations: true, execFn: func(_ []string, _ time.Duration, name string, _ bool, args []string) (string, error) {
+		if name == "lspci" {
+			return "0000:af:02.0 PCI bridge: Intel Corporation ...", nil
+		}
+		t.Fatalf("setpci must not run on an unresolved topology: %s %v", name, args)
+		return "", nil
+	}}
+	profile := profileForTest(9000, "legacy", true)
+	profile.Spec.Policy.DisableACS = true
+
+	state, msg := stepDisableACS(a, nil, profile)
+	if state != v1alpha1.StepBlocked || !strings.Contains(msg, "cannot resolve the PCI path") {
+		t.Fatalf("unresolved topology: %s %q", state, msg)
+	}
+}
+
+// A PCI-backed block device with no upstream bridge is a topology we cannot
+// certify; fail closed rather than sweeping.
+func TestStepDisableACSBlocksWithoutDerivableBridges(t *testing.T) {
+	nvmeRoot, _, _ := acsTestEnv(t)
+	devices := t.TempDir()
+	linkBlockDevice(t, nvmeRoot, "nvme0", mkSysPath(t, devices, "pci0000:3e", "0000:3e:00.0"))
+
+	a := &Agent{hostMutations: true, execFn: func(_ []string, _ time.Duration, name string, _ bool, args []string) (string, error) {
+		if name == "lspci" {
+			return "0000:af:02.0 PCI bridge: Intel Corporation ...", nil
+		}
+		t.Fatalf("setpci must not run without a derivable bridge set: %s %v", name, args)
+		return "", nil
+	}}
+	profile := profileForTest(9000, "legacy", true)
+	profile.Spec.Policy.DisableACS = true
+
+	state, msg := stepDisableACS(a, nil, profile)
+	if state != v1alpha1.StepBlocked || !strings.Contains(msg, "no upstream bridge") {
+		t.Fatalf("no-bridge topology: %s %q", state, msg)
+	}
+}
+
+// With no local block devices there is nothing to protect; the sweep proceeds.
+func TestStepDisableACSNoLocalStorageSweeps(t *testing.T) {
+	acsTestEnv(t)
+	written := false
+	a := &Agent{hostMutations: true, execFn: func(_ []string, _ time.Duration, name string, _ bool, args []string) (string, error) {
+		switch name {
+		case "lspci":
+			return "0000:af:02.0 PCI bridge: Intel Corporation ...", nil
+		case "setpci":
+			if strings.HasSuffix(args[len(args)-1], "=0000") {
+				written = true
+				return "001d\n", nil
+			}
+			if written {
+				return "0000\n", nil
+			}
+			return "001d\n", nil
+		}
+		return "", fmt.Errorf("unexpected exec %s %v", name, args)
+	}}
+	profile := profileForTest(9000, "legacy", true)
+	profile.Spec.Policy.DisableACS = true
+
+	state, msg := stepDisableACS(a, nil, profile)
+	if state != v1alpha1.StepDone || !strings.Contains(msg, "disabled ACS on: 0000:af:02.0") {
+		t.Fatalf("no-local-storage sweep: %s %q", state, msg)
+	}
+	if strings.Contains(msg, "storage-facing bridges") {
+		t.Fatalf("no storage exclusion expected: %q", msg)
 	}
 }

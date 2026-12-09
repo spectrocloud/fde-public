@@ -35,6 +35,11 @@ RDMA namespace mode and SR-IOV tuned consistently.
   controller, leave `eastWest.manageOVS=false` (the default). NodePrep still
   applies the five switchdev `other_config` parameters the datapath requires,
   but does not manage OVS services, the database, bridges or PF attachment.
+- For PCI passthrough preparation (`spec.devicePassthrough`), `driverctl` must
+  be part of `firmware.doca.packages` and the host IOMMU must be enabled. The
+  agent binds every matching `vendor:device` function to `vfio-pci` and
+  persists the override; when the IOMMU is inactive the provisioning stage
+  stages the kernel parameters and reboots first.
 
 
 ## Parameters
@@ -105,6 +110,14 @@ A profile without a `selection` block adopts no nodes.
 | `northSouth.numVFs` | VFs per DPU function when DPU management is enabled. | Integer or numeric string | `0` | No |
 | `northSouth.offloadEngine` | Enables DPU management. `true` flashes and configures BlueField DPUs; `false` leaves DPUs untouched. | Boolean | `false` | No |
 
+### `devicePassthrough` — PCI functions for vfio-pci
+
+| **Parameter** | **Description** | **Type** | **Default Value** | **Required** |
+|---|---|---|---|---|
+| `devicePassthrough.enabled` | Binds every matching PCI function to `vfio-pci` for VM assignment. Requires `driverctl` on the host and an active IOMMU. Disabling does not undo earlier bindings. | Boolean | `false` | No |
+| `devicePassthrough.deviceIDs` | PCI IDs to hand to `vfio-pci`, as `vendor:device` (for example `10de:2bb5`). An ID with no matching function is reported but does not block the walk. | List of strings | `[]` | No |
+| `devicePassthrough.iommuPassthrough` | Adds `iommu=pt` to the managed kernel command line even when the IOMMU is already active. Ignored when `devicePassthrough.enabled` is false. Staged during provisioning, before the first reboot request, so a fresh node's first boot carries it. | Boolean | `false` | No |
+
 ### `rails` — fabric adapters
 
 | **Parameter** | **Description** | **Type** | **Default Value** | **Required** |
@@ -132,7 +145,7 @@ Only adapters listed here are configured.
 | **Parameter** | **Description** | **Type** | **Default Value** | **Required** |
 |---|---|---|---|---|
 | `policy.controlDPU` | Allows DPU control. Required in addition to `northSouth.offloadEngine=true`. | Boolean | `false` | No |
-| `policy.disableACS` | Disables PCIe ACS on adapters, which peer-to-peer GPU traffic requires. | Boolean | `false` | No |
+| `policy.disableACS` | Disables PCIe ACS on adapters, which peer-to-peer GPU traffic requires. Bridges upstream of local block devices (NVMe, SCSI/SATA) are **never** touched — clearing ACS there causes silent storage corruption under translated VT-d — and if the storage topology cannot be resolved the step blocks instead of sweeping. | Boolean | `false` | No |
 | `policy.maxConcurrentFlashes` | Fleet-wide flash window: how many nodes may flash at once. `0` means unlimited. | Integer or numeric string | `0` | No |
 | `policy.capiPause` | Pauses the CAPI Machine while the node is prepared. | Boolean | `false` | No |
 | `policy.workerRoleLabel` | Adds and restores the Kubernetes worker role label when the node is Ready; `ignore` leaves it untouched. | String (`manage`, `ignore`) | `manage` | No |
@@ -171,6 +184,7 @@ Reserved: accepted by the schema but not applied yet.
 
 ## Upgrade
 
+- **Upgrading to 1.2.1** adds `spec.devicePassthrough` for PCI passthrough preparation (bind matching devices to `vfio-pci` via `driverctl`; `devicePassthrough.iommuPassthrough` optionally adds `iommu=pt` to the first boot), and makes `policy.disableACS` storage-safe: bridges upstream of local NVMe/SCSI devices are never touched, and an unresolvable storage topology blocks the step instead of sweeping. The CRDs are chart templates, so a Helm or Palette upgrade applies the new schema automatically; no manual CRD step is required. Existing profiles and NodePrep ledgers are preserved. Add `driverctl` to `firmware.doca.packages` on profiles that enable passthrough; the IOMMU kernel parameters are staged automatically when needed.
 - **Upgrading to 1.1.0** adds `selection.waitForFipsKernel`. The CRDs are chart templates, so a Helm or Palette upgrade applies the new schema automatically; no manual CRD step is required. Upgrades preserve existing `NodePrep` and `NodePrepProfile` objects and their progress ledgers.
   - Retry behavior also changed: a step now gets 10 counted attempts with a longer exponential backoff, and failures caused by an unavailable Kubernetes API server or a DNS server temporarily failing to respond no longer consume the retry budget.
   - A DNS name that does not resolve (`no such host`, `name or service not known`) is treated as a configuration error and still consumes the budget.
@@ -273,4 +287,4 @@ spec:
 
 ## References
 
-- [NodePrep pack source](https://github.com/spectrocloud/fde-public/tree/main/software/ai-nodeprep/pack/ai-nodeprep-1.1.0)
+- [NodePrep pack source](https://github.com/spectrocloud/fde-public/tree/main/software/ai-nodeprep/pack/ai-nodeprep-1.2.1)
