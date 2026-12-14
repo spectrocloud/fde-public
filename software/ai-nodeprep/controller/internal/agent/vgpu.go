@@ -93,6 +93,11 @@ func (a *Agent) reconcileVGPU(ctx context.Context, np *v1alpha1.NodePrep, profil
 			"setvGPUs=true requires devicePassthrough.vGPUType")
 		return
 	}
+	if len(dp.DeviceIDs) == 0 {
+		a.setVGPUState(ctx, np, st, "False", v1alpha1.ReasonMissingDeviceIDs,
+			"setvGPUs=true requires devicePassthrough.deviceIDs; only GPUs listed there are managed")
+		return
+	}
 	if a.nodeprepTaintPresent(ctx) {
 		a.setVGPUState(ctx, np, st, "False", v1alpha1.ReasonWaitingForTaint,
 			"waiting for the nodeprep taint to be released so the vgpu-manager can schedule on this node")

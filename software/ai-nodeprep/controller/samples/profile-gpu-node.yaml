@@ -127,6 +127,9 @@ spec:
   # step skips and the devices stay on vfio-pci.
   #devicePassthrough:
   #  enabled: true
+  #  # Required for both vfio passthrough and vGPU: only PCI functions/GPUs
+  #  # whose vendor:device ID is listed here are managed. An empty list
+  #  # binds nothing and configures no vGPU.
   #  deviceIDs:
   #    - 10de:2bb5
   #  # Add iommu=pt to the managed grub parameters even when the IOMMU is
@@ -137,5 +140,7 @@ spec:
   #  # vGPU mode (Ada+ GPUs with SR-IOV VFs): the vgpu-manager creates the
   #  # VFs; the agent waits for them after the taint is lifted, prepares MIG
   #  # when the type is MIG-backed, and writes the type to the first VFs.
+  #  # Only the GPUs selected by deviceIDs above are managed; setvGPUs
+  #  # without deviceIDs does nothing.
   #  setvGPUs: true
   #  vGPUType: DC-48C

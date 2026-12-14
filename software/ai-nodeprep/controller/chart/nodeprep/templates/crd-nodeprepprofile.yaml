@@ -245,10 +245,13 @@ spec:
                     deviceIDs:
                       description: >-
                         PCI vendor:device IDs to hand to vfio-pci, e.g.
-                        "10de:2bb5". Every function on the node carrying one of
-                        these IDs is a target. An ID with no matching function is
-                        reported but does not block the walk, so one profile can
-                        be applied to a fleet with heterogeneous hardware.
+                        "10de:2bb5". Also selects the GPUs for vGPU
+                        orchestration: only functions/GPUs whose ID is listed
+                        are managed, so this is required when setvGPUs is true.
+                        Every function on the node carrying one of these IDs is
+                        a target. An ID with no matching function is reported
+                        but does not block the walk, so one profile can be
+                        applied to a fleet with heterogeneous hardware.
                       type: array
                       items:
                         type: string
@@ -273,7 +276,8 @@ spec:
                     setvGPUs:
                       description: >-
                         Turns the section into NVIDIA vGPU orchestration for
-                        the selected GPUs instead of vfio-pci assignment. The
+                        the GPUs selected by deviceIDs (required; an empty list
+                        configures no vGPU) instead of vfio-pci assignment. The
                         vgpu-manager creates the VFs and leaves them on the
                         nvidia driver; the agent waits for the VFs after the
                         node taint is released, prepares MIG when the selected

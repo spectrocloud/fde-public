@@ -598,3 +598,21 @@ func TestCountGPUs(t *testing.T) {
 		t.Fatalf("countGPUs = %d physical, %d virtual; want 1/2", phys, virt)
 	}
 }
+
+// vGPU orchestration only manages GPUs listed in deviceIDs; without IDs it
+// reports the missing requirement instead of looking at every GPU.
+func TestReconcileVGPURequiresDeviceIDs(t *testing.T) {
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-1"}}
+	a, _ := vgpuTestAgent(t, node, nil, func(context.Context, string, string, string, []string) (string, error) {
+		t.Fatal("no pod exec expected without deviceIDs")
+		return "", nil
+	})
+	profile := vgpuProfile("DC-2-48C")
+	profile.Spec.DevicePassthrough.DeviceIDs = nil
+	np := &v1alpha1.NodePrep{ObjectMeta: metav1.ObjectMeta{Name: "node-1"}}
+
+	a.reconcileVGPU(context.Background(), np, profile, "boot-1")
+	if np.Status.VGPU == nil || np.Status.VGPU.State != v1alpha1.ReasonMissingDeviceIDs {
+		t.Fatalf("status = %+v, want MissingDeviceIDs", np.Status.VGPU)
+	}
+}

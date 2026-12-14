@@ -213,10 +213,12 @@ spec:
 ```
 
 `setvGPUs: true` turns the section into post-Ready NVIDIA vGPU orchestration
-for the selected GPUs (Ada Lovelace and newer). The `deviceIDs` select the
-parent GPUs; GPU-class functions are skipped by the vfio-pci step, while any
-non-GPU IDs in the list are still bound to vfio-pci. The vgpu-manager pod owns
-VF creation and leaves the VFs on the nvidia driver.
+for the GPUs selected by `spec.devicePassthrough.deviceIDs` (Ada Lovelace and
+newer). **`deviceIDs` is required for vGPU:** only GPUs whose vendor:device ID
+is listed are managed, and an empty list configures no vGPU. GPU-class
+functions are skipped by the vfio-pci step, while any non-GPU IDs in the list
+are still bound to vfio-pci. The vgpu-manager pod owns VF creation and leaves
+the VFs on the nvidia driver.
 
 The pass runs only after the taint is released (otherwise the vgpu-manager
 cannot schedule), waits for `sriov_numvfs == sriov_totalvfs` on every selected

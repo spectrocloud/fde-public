@@ -152,6 +152,7 @@ const (
 	ReasonDraining            = "Draining"
 	ReasonResetting           = "Resetting"
 	ReasonWaitingForMIGReset  = "WaitingForMIGReset"
+	ReasonMissingDeviceIDs    = "MissingDeviceIDs"
 	// vGPU orchestration reasons.
 	ReasonWaitingForTaint       = "WaitingForTaint"
 	ReasonWaitingForHostDriver  = "WaitingForHostDriver"
