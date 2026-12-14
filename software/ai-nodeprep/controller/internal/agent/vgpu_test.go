@@ -569,3 +569,32 @@ func TestVGPUTypeChangeSwap(t *testing.T) {
 		t.Fatalf("VF2 after swap = %q, want 0", got)
 	}
 }
+
+func TestVGPUChangeInProgress(t *testing.T) {
+	if vGPUChangeInProgress(nil) {
+		t.Fatal("nil NodePrep is not a change")
+	}
+	np := &v1alpha1.NodePrep{}
+	if vGPUChangeInProgress(np) {
+		t.Fatal("empty NodePrep is not a change")
+	}
+	np.Annotations = map[string]string{v1alpha1.VGPUChangeAnnotation: "DC-2-48C"}
+	if !vGPUChangeInProgress(np) {
+		t.Fatal("change annotation must hold the cordon")
+	}
+	np.Annotations = map[string]string{v1alpha1.VGPUChangeStateAnnotation: "waiting-vfs"}
+	if !vGPUChangeInProgress(np) {
+		t.Fatal("swap state must hold the cordon")
+	}
+}
+
+func TestCountGPUs(t *testing.T) {
+	phys, virt := countGPUs([]v1alpha1.GpuStatus{
+		{PCI: "0000:b2:00.0"},
+		{PCI: "0000:b2:00.2", Virtual: true},
+		{PCI: "0000:b2:00.3", Virtual: true},
+	})
+	if phys != 1 || virt != 2 {
+		t.Fatalf("countGPUs = %d physical, %d virtual; want 1/2", phys, virt)
+	}
+}

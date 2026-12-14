@@ -283,13 +283,17 @@ func stepDevicePassthrough(a *Agent, np *v1alpha1.NodePrep, profile *v1alpha1.No
 	}
 	if len(devs) == 0 {
 		if skippedGPUCount > 0 {
-			parents := "no parent GPU matched"
+			parents := "none matched"
 			if len(skippedGPUParents) > 0 {
 				parents = strings.Join(skippedGPUParents, ", ")
 			}
+			targetType := strings.TrimSpace(profile.Spec.DevicePassthrough.VGPUType)
+			if targetType == "" {
+				targetType = "unset"
+			}
 			return v1alpha1.StepDone, fmt.Sprintf(
-				"skipped %d GPU function(s) for vGPU mode (setvGPUs=true): %d parent GPU(s) (%s); parent GPUs and VFs stay on the nvidia driver",
-				skippedGPUCount, len(skippedGPUParents), parents)
+				"skipped for vGPU mode (setvGPUs=true, vGPUType=%s): %d physical GPU(s) (%s), %d vGPU VF(s); parent GPUs and VFs stay on the nvidia driver",
+				targetType, len(skippedGPUParents), parents, skippedGPUCount-len(skippedGPUParents))
 		}
 		return v1alpha1.StepDone, fmt.Sprintf("no PCI devices match %s; nothing to bind", strings.Join(ids, ", "))
 	}

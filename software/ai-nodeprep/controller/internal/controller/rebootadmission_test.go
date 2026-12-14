@@ -265,3 +265,24 @@ func TestRefreshVGPUChangeAdmission(t *testing.T) {
 		t.Fatalf("stale vGPU change condition not removed: %+v", conds)
 	}
 }
+
+func TestVGPUChangeHolderPrefersInProgress(t *testing.T) {
+	ctx := context.Background()
+	a := nodeprepObject("node-a", string(v1alpha1.PhaseReady), false, false)
+	a.SetAnnotations(map[string]string{v1alpha1.VGPUChangeAnnotation: "DC-2-48C"})
+	z := nodeprepObject("node-z", string(v1alpha1.PhaseReady), false, false)
+	z.SetAnnotations(map[string]string{
+		v1alpha1.VGPUChangeAnnotation:      "DC-2-48C",
+		v1alpha1.VGPUChangeStateAnnotation: "draining",
+	})
+	c := rebootAdmissionController(a, z)
+	if h, inProgress, err := c.vgpuChangeHolder(ctx); err != nil || h != "node-z" || !inProgress {
+		t.Fatalf("in-progress holder = %q,%v,%v; want node-z,true", h, inProgress, err)
+	}
+
+	// No in-progress node: lexicographically first annotated node.
+	c = rebootAdmissionController(a)
+	if h, inProgress, err := c.vgpuChangeHolder(ctx); err != nil || h != "node-a" || inProgress {
+		t.Fatalf("first candidate = %q,%v,%v; want node-a,false", h, inProgress, err)
+	}
+}

@@ -58,6 +58,10 @@ type Controller struct {
 	// controller started (fresh-cluster bootstrap ordering) would never be
 	// seen again without it.
 	lastCRDProbe time.Time
+	// Last serialized-reboot completion observed, logged once per new
+	// completion so the controller pod shows the inter-node pacing.
+	lastRebootCompletion time.Time
+	lastRebootFrom       string
 }
 
 func New(client kubernetes.Interface, dyn dynamic.Interface, ns string) *Controller {
@@ -566,36 +570,50 @@ func (c *Controller) refreshAdmissionConditions(ctx context.Context, np *v1alpha
 // carrying VGPUChangeAnnotation is admitted at a time. The holder keeps the
 // slot until its agent clears the annotation after the new type is configured.
 func (c *Controller) refreshVGPUChangeAdmission(ctx context.Context, np *v1alpha1.NodePrep, conds *[]metav1.Condition) bool {
+	set := func(status, reason, message string) bool {
+		changed := k8sutil.SetCondition(conds, v1alpha1.ConditionVGPUChangeAdmitted, status, reason, message, 0)
+		if changed {
+			fmt.Printf("[nodeprep] %s: vGPU type swap VGPUChangeAdmitted=%s/%s: %s\n", np.Name, status, reason, message)
+		}
+		return changed
+	}
 	if np.Annotations[v1alpha1.VGPUChangeAnnotation] == "" {
 		for i := range *conds {
 			if (*conds)[i].Type == v1alpha1.ConditionVGPUChangeAdmitted {
 				*conds = append((*conds)[:i], (*conds)[i+1:]...)
+				fmt.Printf("[nodeprep] %s: vGPU type-swap window condition cleared (swap annotations gone)\n", np.Name)
 				return true
 			}
 		}
 		return false
 	}
-	holder, err := c.vgpuChangeHolder(ctx)
+	target := np.Annotations[v1alpha1.VGPUChangeAnnotation]
+	holder, inProgress, err := c.vgpuChangeHolder(ctx)
 	if err != nil {
-		return k8sutil.SetCondition(conds, v1alpha1.ConditionVGPUChangeAdmitted, "False", "ChangeWindowCheckFailed",
-			fmt.Sprintf("cannot determine the vGPU type-swap window (%v); admission held", err), 0)
+		return set("False", "ChangeWindowCheckFailed",
+			fmt.Sprintf("cannot determine the vGPU type-swap window (%v); admission held", err))
 	}
 	if holder == np.Name {
-		return k8sutil.SetCondition(conds, v1alpha1.ConditionVGPUChangeAdmitted, "True", v1alpha1.ReasonAdmitted,
-			"one-at-a-time vGPU type-swap window granted", 0)
+		msg := fmt.Sprintf("one-at-a-time vGPU type-swap window granted for %s", target)
+		if inProgress {
+			msg += " (swap in progress)"
+		}
+		return set("True", v1alpha1.ReasonAdmitted, msg)
 	}
-	return k8sutil.SetCondition(conds, v1alpha1.ConditionVGPUChangeAdmitted, "False", v1alpha1.ReasonChangeWindowBusy,
-		fmt.Sprintf("waiting for %s's vGPU type swap", holder), 0)
+	return set("False", v1alpha1.ReasonChangeWindowBusy,
+		fmt.Sprintf("waiting for %s's vGPU type swap (%s)", holder, target))
 }
 
-// vgpuChangeHolder returns the lexicographically first non-Failed NodePrep
-// annotated for a vGPU type swap.
-func (c *Controller) vgpuChangeHolder(ctx context.Context) (string, error) {
+// vgpuChangeHolder returns the node that owns the vGPU type-swap window. A
+// node already mid-swap (VGPUChangeStateAnnotation set) keeps the slot even
+// if a lexicographically earlier node becomes a candidate later; otherwise
+// the first annotated non-Failed node is chosen.
+func (c *Controller) vgpuChangeHolder(ctx context.Context) (string, bool, error) {
 	list, err := c.dyn.Resource(nodePrepsGVR).List(ctx, metav1.ListOptions{})
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
-	var candidates []string
+	var candidates, inProgress []string
 	for i := range list.Items {
 		item := &list.Items[i]
 		if item.GetAnnotations()[v1alpha1.VGPUChangeAnnotation] == "" {
@@ -606,12 +624,19 @@ func (c *Controller) vgpuChangeHolder(ctx context.Context) (string, error) {
 			continue
 		}
 		candidates = append(candidates, item.GetName())
+		if item.GetAnnotations()[v1alpha1.VGPUChangeStateAnnotation] != "" {
+			inProgress = append(inProgress, item.GetName())
+		}
+	}
+	if len(inProgress) > 0 {
+		sortStrings(inProgress)
+		return inProgress[0], true, nil
 	}
 	if len(candidates) == 0 {
-		return "", nil
+		return "", false, nil
 	}
 	sortStrings(candidates)
-	return candidates[0], nil
+	return candidates[0], false, nil
 }
 
 // refreshRebootAdmission implements the one-at-a-time Ready-origin reboot
@@ -624,54 +649,64 @@ func (c *Controller) vgpuChangeHolder(ctx context.Context) (string, error) {
 // previous node's serialized reboot completed, so its workloads can stabilize
 // before the next node is drained/rebooted.
 func (c *Controller) refreshRebootAdmission(ctx context.Context, np *v1alpha1.NodePrep, phase v1alpha1.Phase, pol v1alpha1.PolicySpec, conds *[]metav1.Condition) bool {
+	set := func(status, reason, message string) bool {
+		changed := k8sutil.SetCondition(conds, v1alpha1.ConditionRebootAdmitted, status, reason, message, 0)
+		if changed {
+			fmt.Printf("[nodeprep] %s: serialized reboot RebootAdmitted=%s/%s: %s\n", np.Name, status, reason, message)
+		}
+		return changed
+	}
 	if np.Annotations[v1alpha1.ReadyRebootAnnotation] == "" {
 		// No annotation: drop a stale admission condition.
 		for i := range *conds {
 			if (*conds)[i].Type == v1alpha1.ConditionRebootAdmitted {
 				*conds = append((*conds)[:i], (*conds)[i+1:]...)
+				fmt.Printf("[nodeprep] %s: serialized reboot window condition cleared (no ready-reboot annotation)\n", np.Name)
 				return true
 			}
 		}
 		return false
 	}
 	if phase == v1alpha1.PhaseReady || phase == v1alpha1.PhaseFailed {
-		return k8sutil.SetCondition(conds, v1alpha1.ConditionRebootAdmitted, "False", v1alpha1.ReasonNotApplicable,
-			"node is not mid-re-walk; the Ready-origin reboot window does not apply", 0)
+		return set("False", v1alpha1.ReasonNotApplicable,
+			"node is not mid-re-walk; the Ready-origin reboot window does not apply")
 	}
 	holder, rebooting, err := c.readyRebootHolder(ctx)
 	if err != nil {
-		return k8sutil.SetCondition(conds, v1alpha1.ConditionRebootAdmitted, "False", "RebootWindowCheckFailed",
-			fmt.Sprintf("cannot determine the one-at-a-time reboot window (%v); admission held", err), 0)
+		return set("False", "RebootWindowCheckFailed",
+			fmt.Sprintf("cannot determine the one-at-a-time reboot window (%v); admission held", err))
 	}
 	if holder == "" {
-		return k8sutil.SetCondition(conds, v1alpha1.ConditionRebootAdmitted, "False", v1alpha1.ReasonRebootWindowBusy,
-			"no eligible annotated node found; admission held", 0)
+		return set("False", v1alpha1.ReasonRebootWindowBusy,
+			"no eligible annotated node found; admission held")
 	}
 	if !rebooting {
 		delay, delayErr := pol.RebootDelayDuration()
 		if delayErr != nil {
-			return k8sutil.SetCondition(conds, v1alpha1.ConditionRebootAdmitted, "False", v1alpha1.ReasonInvalidPolicy,
-				delayErr.Error()+"; admission held", 0)
+			return set("False", v1alpha1.ReasonInvalidPolicy, delayErr.Error()+"; admission held")
 		}
 		if delay > 0 {
 			latest, from, latestErr := c.latestRebootCompletion(ctx)
 			if latestErr != nil {
-				return k8sutil.SetCondition(conds, v1alpha1.ConditionRebootAdmitted, "False", "RebootWindowCheckFailed",
-					fmt.Sprintf("cannot read serialized reboot completion times (%v); admission held", latestErr), 0)
+				return set("False", "RebootWindowCheckFailed",
+					fmt.Sprintf("cannot read serialized reboot completion times (%v); admission held", latestErr))
 			}
 			if !latest.IsZero() && time.Since(latest) < delay {
-				return k8sutil.SetCondition(conds, v1alpha1.ConditionRebootAdmitted, "False", v1alpha1.ReasonRebootDelay,
+				return set("False", v1alpha1.ReasonRebootDelay,
 					fmt.Sprintf("waiting %s for workloads to stabilize after %s's reboot (policy.rebootDelay=%s)",
-						(delay-time.Since(latest)).Round(time.Second), from, delay), 0)
+						(delay-time.Since(latest)).Round(time.Second), from, delay))
 			}
 		}
 	}
 	if holder == np.Name {
-		return k8sutil.SetCondition(conds, v1alpha1.ConditionRebootAdmitted, "True", v1alpha1.ReasonAdmitted,
-			"one-at-a-time Ready-origin reboot window granted", 0)
+		msg := "one-at-a-time Ready-origin reboot window granted"
+		if rebooting {
+			msg += " (in-flight reboot)"
+		}
+		return set("True", v1alpha1.ReasonAdmitted, msg)
 	}
-	return k8sutil.SetCondition(conds, v1alpha1.ConditionRebootAdmitted, "False", v1alpha1.ReasonRebootWindowBusy,
-		fmt.Sprintf("waiting for %s's Ready-origin reboot window", holder), 0)
+	return set("False", v1alpha1.ReasonRebootWindowBusy,
+		fmt.Sprintf("waiting for %s's Ready-origin reboot window", holder))
 }
 
 // readyRebootHolder picks the single annotated NodePrep allowed to reboot:
@@ -739,6 +774,11 @@ func (c *Controller) latestRebootCompletion(ctx context.Context) (time.Time, str
 		if t.After(latest) {
 			latest, from = t, item.GetName()
 		}
+	}
+	if latest.After(c.lastRebootCompletion) {
+		c.lastRebootCompletion = latest
+		c.lastRebootFrom = from
+		fmt.Printf("[nodeprep] %s: serialized reboot completed at %s\n", from, latest.UTC().Format(time.RFC3339))
 	}
 	return latest, from, nil
 }

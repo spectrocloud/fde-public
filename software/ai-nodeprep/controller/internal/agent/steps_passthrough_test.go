@@ -624,6 +624,38 @@ func TestDevicePassthroughSkipsGPUsForVGPU(t *testing.T) {
 	if state != v1alpha1.StepDone || !strings.Contains(msg, "for vGPU mode") {
 		t.Fatalf("vGPU skip: %s %q", state, msg)
 	}
+	for _, want := range []string{"vGPUType=DC-48C", "1 physical GPU(s)", "0 vGPU VF(s)"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("skip message missing %q: %q", want, msg)
+		}
+	}
+}
+
+// The skip message splits physical GPUs from vGPU VFs and names the target
+// vGPU type.
+func TestDevicePassthroughVGPUSkipSplitsCounts(t *testing.T) {
+	sysRoot, etc, _, _ := ptRoots(t)
+	addPTDevice(t, sysRoot, "0000:b2:00.0", "10de", "2bb5", "nvidia")
+	addPTDevice(t, sysRoot, "0000:b2:00.2", "10de", "2bb5", "nvidia")
+	if err := os.WriteFile(filepath.Join(sysRoot, "0000:b2:00.2", "physfn"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	a := ptAgent(etc, func(_ []string, _ time.Duration, _ string, _ bool, _ []string) (string, error) {
+		t.Fatal("no vfio binding expected for GPU functions in vGPU mode")
+		return "", nil
+	})
+	p := ptProfile("10de:2bb5")
+	p.Spec.DevicePassthrough.SetVGPUs = true
+	p.Spec.DevicePassthrough.VGPUType = "DC-2-48C"
+	state, msg := stepDevicePassthrough(a, &v1alpha1.NodePrep{}, p)
+	if state != v1alpha1.StepDone {
+		t.Fatalf("vGPU split skip: %s %q", state, msg)
+	}
+	for _, want := range []string{"vGPUType=DC-2-48C", "1 physical GPU(s)", "1 vGPU VF(s)"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("skip message missing %q: %q", want, msg)
+		}
+	}
 }
 
 // Non-GPU IDs in the same profile still go through the vfio-pci step.

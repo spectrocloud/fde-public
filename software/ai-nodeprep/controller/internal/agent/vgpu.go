@@ -558,6 +558,17 @@ func (a *Agent) advanceVGPUChange(ctx context.Context, np *v1alpha1.NodePrep, pr
 	}
 }
 
+// vGPUChangeInProgress reports whether a vGPU type swap owns the node's
+// cordon. The Ready loop and the boot-change path must not uncordon it until
+// finishVGPUChange releases the window.
+func vGPUChangeInProgress(np *v1alpha1.NodePrep) bool {
+	if np == nil {
+		return false
+	}
+	return np.Annotations[v1alpha1.VGPUChangeAnnotation] != "" ||
+		np.Annotations[v1alpha1.VGPUChangeStateAnnotation] != ""
+}
+
 // finishVGPUChange releases the swap window after the new type is configured:
 // uncordon first, then clear the swap annotations. If the uncordon fails the
 // annotations stay so the controller does not admit the next node.

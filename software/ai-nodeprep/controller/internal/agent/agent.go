@@ -559,8 +559,10 @@ func (a *Agent) cycle(ctx context.Context, bootID string) {
 			np.Status.BootID = bootID
 			np.Status.Conditions = conds
 			a.clearReadyRebootAnnotation(ctx, np)
-			if err := a.uncordonAfterDrain(ctx, np); err != nil {
-				a.logf("uncordon after drain: %v", err)
+			if !vGPUChangeInProgress(np) {
+				if err := a.uncordonAfterDrain(ctx, np); err != nil {
+					a.logf("uncordon after drain: %v", err)
+				}
 			}
 		}
 	}
@@ -669,8 +671,13 @@ func (a *Agent) cycle(ctx context.Context, bootID string) {
 		a.checkpointReboot(ctx)
 	case v1alpha1.PhaseReady:
 		a.pendingReboot = nil // goals met; the walk no longer owes a reboot
-		if err := a.uncordonAfterDrain(ctx, np); err != nil {
-			a.logf("uncordon after drain: %v", err)
+		// A vGPU type swap owns the cordon until finishVGPUChange uncordons
+		// it after the new types are set; the Ready loop must not release it
+		// early.
+		if !vGPUChangeInProgress(np) {
+			if err := a.uncordonAfterDrain(ctx, np); err != nil {
+				a.logf("uncordon after drain: %v", err)
+			}
 		}
 		a.clearReadyRebootAnnotation(ctx, np)
 		a.verifyReady(ctx, np, profile, bootID)
@@ -785,7 +792,9 @@ func (a *Agent) refreshInventory(ctx context.Context, np *v1alpha1.NodePrep, pro
 	if reflect.DeepEqual(np.Status.Nics, nics) && reflect.DeepEqual(np.Status.Gpus, gpus) {
 		return nil
 	}
-	a.logf("inventory: %d NIC(s), %d GPU(s), %d Mellanox function(s)", len(nics), len(gpus), len(mellanox))
+	physical, virtual := countGPUs(gpus)
+	a.logf("inventory: NICs %d, Mellanox functions %d", len(nics), len(mellanox))
+	a.logf("inventory: physical GPUs %d, vGPUs %d", physical, virtual)
 	np.Status.Nics = nics
 	np.Status.Gpus = gpus
 	return a.patchStatus(ctx, map[string]interface{}{

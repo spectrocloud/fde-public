@@ -594,6 +594,9 @@ type GpuStatus struct {
 	Name      string `json:"name,omitempty"`
 	LinkWidth string `json:"linkWidth,omitempty"`
 	LinkSpeed string `json:"linkSpeed,omitempty"`
+	// Virtual marks an SR-IOV VF of a GPU (the vGPU-capable functions the
+	// vgpu-manager creates). Physical GPUs have it false.
+	Virtual bool `json:"virtual,omitempty"`
 }
 
 type NodePrepStatus struct {
