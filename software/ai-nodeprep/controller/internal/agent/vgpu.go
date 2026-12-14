@@ -13,6 +13,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/remotecommand"
@@ -42,6 +43,16 @@ const (
 	vgpuCurrentFile      = "nvidia/current_vgpu_type"
 	vgpuInventoryTTL     = 60 * time.Second
 	vgpuTaintTTL         = 15 * time.Second
+)
+
+// vGPU type-swap states, persisted in VGPUChangeStateAnnotation so an agent
+// restart resumes the swap.
+const (
+	vgpuChangeStateDraining       = "draining"
+	vgpuChangeStateEvicting       = "evicting"
+	vgpuChangeStateWaitingManager = "waiting-manager"
+	vgpuChangeStateWaitingVFs     = "waiting-vfs"
+	vgpuChangeStateConfiguring    = "configuring"
 )
 
 // vgpuCreatable is one line of a VF's creatable_vgpu_types file.
@@ -96,6 +107,19 @@ func (a *Agent) reconcileVGPU(ctx context.Context, np *v1alpha1.NodePrep, profil
 	if len(gpus) == 0 {
 		a.setVGPUState(ctx, np, st, "False", v1alpha1.ReasonNotApplicable,
 			"no GPU on this node matches devicePassthrough.deviceIDs; vGPU orchestration does not apply")
+		return
+	}
+
+	// A type swap in progress may intentionally have no VFs (the manager was
+	// evicted). Advance it before the normal VF-readiness checks; once it
+	// reaches "configuring", the node is back at the base scenario and the
+	// normal flow below takes over.
+	changeState := ""
+	if np != nil {
+		changeState = np.Annotations[v1alpha1.VGPUChangeStateAnnotation]
+	}
+	if changeState != "" && changeState != vgpuChangeStateConfiguring {
+		a.advanceVGPUChange(ctx, np, profile, gpus, st)
 		return
 	}
 
@@ -184,6 +208,38 @@ func (a *Agent) reconcileVGPU(ctx context.Context, np *v1alpha1.NodePrep, profil
 	st.DesiredInstances = first.MaxInstances
 	st.MIGProfileID = first.MIGProfileID
 
+	// Type change: at least one VF carries a different, non-zero vGPU type.
+	// A fresh/partially configured set may have zero or the desired type;
+	// only a genuinely different active type needs the drain/reset swap.
+	if first.TypeID > 0 {
+		current, err := vgpuCurrentTypes(gpus, vfsByGPU)
+		if err != nil {
+			a.setVGPUState(ctx, np, st, "False", v1alpha1.ReasonVGPUFailed, fmt.Sprintf("reading current_vgpu_type: %v", err))
+			return
+		}
+		if vgpuHasOtherType(current, first.TypeID) {
+			if np == nil {
+				a.setVGPUState(ctx, np, st, "False", v1alpha1.ReasonVGPUFailed, "vGPU type change detected without a NodePrep object")
+				return
+			}
+			if err := a.setAnnotation(np, v1alpha1.VGPUChangeAnnotation, vgpuType); err != nil {
+				a.setVGPUState(ctx, np, st, "False", v1alpha1.ReasonVGPUFailed, fmt.Sprintf("recording the vGPU type change: %v", err))
+				return
+			}
+			if k8sutil.ConditionStatus(np.Status.Conditions, v1alpha1.ConditionVGPUChangeAdmitted) != "True" {
+				a.setVGPUState(ctx, np, st, "False", v1alpha1.ReasonWaitingForAdmission,
+					fmt.Sprintf("vGPU type change to %s detected; waiting for the one-at-a-time vGPU change window", vgpuType))
+				return
+			}
+			if err := a.setAnnotation(np, v1alpha1.VGPUChangeStateAnnotation, vgpuChangeStateDraining); err != nil {
+				a.setVGPUState(ctx, np, st, "False", v1alpha1.ReasonVGPUFailed, fmt.Sprintf("recording the vGPU swap state: %v", err))
+				return
+			}
+			a.advanceVGPUChange(ctx, np, profile, gpus, st)
+			return
+		}
+	}
+
 	// Idempotency: if the intended VFs already carry the type and every other
 	// VF is 0, the node is configured. Do not re-read creatable_vgpu_types on
 	// a configured VF — the driver may stop listing types there once the VF
@@ -191,6 +247,7 @@ func (a *Agent) reconcileVGPU(ctx context.Context, np *v1alpha1.NodePrep, profil
 	if first.TypeID > 0 {
 		if ok, configured := vgpuVFsConfigured(gpus, vfsByGPU, first.MaxInstances, first.TypeID); ok {
 			st.ConfiguredVFs = configured
+			a.finishVGPUChange(ctx, np)
 			a.setVGPUState(ctx, np, st, "True", v1alpha1.ReasonVGPUConfigured,
 				fmt.Sprintf("vGPU type %s already configured on %d VF(s) (%d per GPU; MIG profile %d)",
 					vgpuType, len(configured), first.MaxInstances, first.MIGProfileID))
@@ -305,9 +362,224 @@ func (a *Agent) reconcileVGPU(ctx context.Context, np *v1alpha1.NodePrep, profil
 		}
 	}
 	st.ConfiguredVFs = configured
+	a.finishVGPUChange(ctx, np)
 	a.setVGPUState(ctx, np, st, "True", v1alpha1.ReasonVGPUConfigured,
 		fmt.Sprintf("vGPU type %s configured on %d VF(s) (%d per GPU; MIG profile %d)",
 			vgpuType, len(configured), first.MaxInstances, first.MIGProfileID))
+}
+
+// vgpuCurrentTypes reads every selected VF's current_vgpu_type.
+func vgpuCurrentTypes(gpus []ptDevice, vfsByGPU map[string][]string) (map[string]string, error) {
+	out := map[string]string{}
+	for _, gpu := range gpus {
+		for _, vf := range vfsByGPU[gpu.pci] {
+			b, err := os.ReadFile(filepath.Join(sysBusPCIRoot, vf, vgpuCurrentFile))
+			if err != nil {
+				return nil, err
+			}
+			out[vf] = strings.TrimSpace(string(b))
+		}
+	}
+	return out, nil
+}
+
+// vgpuHasOtherType reports whether any VF carries a non-zero type other than
+// the desired one — the signal that a drain/reset swap is required.
+func vgpuHasOtherType(current map[string]string, desired uint64) bool {
+	want := strconv.FormatUint(desired, 10)
+	for _, v := range current {
+		if v != "" && v != "0" && v != want {
+			return true
+		}
+	}
+	return false
+}
+
+// advanceVGPUChange runs the one-node type-swap state machine: drain, evict
+// the per-node vgpu-manager (VF/driver/MIG reset), wait for the new manager
+// and recreated VFs, then mark the node ready for the normal configuration
+// flow. State is persisted in annotations so an agent restart resumes it.
+func (a *Agent) advanceVGPUChange(ctx context.Context, np *v1alpha1.NodePrep, profile *v1alpha1.NodePrepProfile, gpus []ptDevice, st *v1alpha1.VGPUStatus) {
+	if np == nil {
+		return
+	}
+	state := np.Annotations[v1alpha1.VGPUChangeStateAnnotation]
+	switch state {
+	case "", vgpuChangeStateDraining:
+		if a.vgpuDrainFn == nil {
+			a.setVGPUState(ctx, np, st, "False", v1alpha1.ReasonVGPUFailed, "vGPU type change drain is not configured")
+			return
+		}
+		done, msg, err := a.vgpuDrainFn(ctx, np, profile)
+		if err != nil {
+			a.setVGPUState(ctx, np, st, "False", v1alpha1.ReasonVGPUFailed, "node drain before vGPU type change: "+err.Error())
+			return
+		}
+		if !done {
+			a.setVGPUState(ctx, np, st, "False", v1alpha1.ReasonDraining, msg)
+			return
+		}
+		pod, err := a.findVGPUManagerPod(ctx)
+		if err != nil {
+			a.setVGPUState(ctx, np, st, "False", v1alpha1.ReasonVGPUFailed, fmt.Sprintf("listing the vgpu-manager pod: %v", err))
+			return
+		}
+		if pod == nil {
+			if err := a.setAnnotation(np, v1alpha1.VGPUManagerEvictedAnnotation, ""); err != nil {
+				a.setVGPUState(ctx, np, st, "False", v1alpha1.ReasonVGPUFailed, fmt.Sprintf("recording the vgpu-manager eviction: %v", err))
+				return
+			}
+			if err := a.setAnnotation(np, v1alpha1.VGPUChangeStateAnnotation, vgpuChangeStateWaitingManager); err != nil {
+				a.setVGPUState(ctx, np, st, "False", v1alpha1.ReasonVGPUFailed, fmt.Sprintf("recording the vGPU swap state: %v", err))
+				return
+			}
+			a.setVGPUState(ctx, np, st, "False", v1alpha1.ReasonResetting,
+				"drain complete; vgpu-manager is not running; waiting for it to restart")
+			return
+		}
+		if err := a.setAnnotation(np, v1alpha1.VGPUManagerEvictedAnnotation, string(pod.UID)); err != nil {
+			a.setVGPUState(ctx, np, st, "False", v1alpha1.ReasonVGPUFailed, fmt.Sprintf("recording the vgpu-manager eviction: %v", err))
+			return
+		}
+		if err := a.setAnnotation(np, v1alpha1.VGPUChangeStateAnnotation, vgpuChangeStateEvicting); err != nil {
+			a.setVGPUState(ctx, np, st, "False", v1alpha1.ReasonVGPUFailed, fmt.Sprintf("recording the vGPU swap state: %v", err))
+			return
+		}
+		if err := a.client.CoreV1().Pods(pod.Namespace).Delete(ctx, pod.Name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+			a.setVGPUState(ctx, np, st, "False", v1alpha1.ReasonVGPUFailed,
+				fmt.Sprintf("deleting vgpu-manager pod %s/%s: %v", pod.Namespace, pod.Name, err))
+			return
+		}
+		a.vgpuInfos = nil // the driver is being unloaded; re-read the inventory later
+		a.setVGPUState(ctx, np, st, "False", v1alpha1.ReasonResetting,
+			"vgpu-manager pod evicted; waiting for it to restart and recreate VFs")
+	case vgpuChangeStateEvicting:
+		pod, err := a.findVGPUManagerPod(ctx)
+		if err != nil {
+			a.setVGPUState(ctx, np, st, "False", v1alpha1.ReasonVGPUFailed, fmt.Sprintf("listing the vgpu-manager pod: %v", err))
+			return
+		}
+		evicted := np.Annotations[v1alpha1.VGPUManagerEvictedAnnotation]
+		if pod != nil && string(pod.UID) == evicted {
+			if err := a.client.CoreV1().Pods(pod.Namespace).Delete(ctx, pod.Name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+				a.setVGPUState(ctx, np, st, "False", v1alpha1.ReasonVGPUFailed,
+					fmt.Sprintf("deleting vgpu-manager pod %s/%s: %v", pod.Namespace, pod.Name, err))
+				return
+			}
+			a.setVGPUState(ctx, np, st, "False", v1alpha1.ReasonResetting,
+				"waiting for the evicted vgpu-manager pod to terminate")
+			return
+		}
+		if err := a.setAnnotation(np, v1alpha1.VGPUChangeStateAnnotation, vgpuChangeStateWaitingManager); err != nil {
+			a.setVGPUState(ctx, np, st, "False", v1alpha1.ReasonVGPUFailed, fmt.Sprintf("recording the vGPU swap state: %v", err))
+			return
+		}
+		a.setVGPUState(ctx, np, st, "False", v1alpha1.ReasonResetting,
+			"vgpu-manager pod is restarting; waiting for the new pod")
+	case vgpuChangeStateWaitingManager:
+		pod, err := a.findVGPUManagerPod(ctx)
+		if err != nil {
+			a.setVGPUState(ctx, np, st, "False", v1alpha1.ReasonVGPUFailed, fmt.Sprintf("listing the vgpu-manager pod: %v", err))
+			return
+		}
+		if pod == nil {
+			a.setVGPUState(ctx, np, st, "False", v1alpha1.ReasonWaitingForVGPUManager,
+				"waiting for the restarted vgpu-manager pod to become Ready")
+			return
+		}
+		if evicted := np.Annotations[v1alpha1.VGPUManagerEvictedAnnotation]; evicted != "" && string(pod.UID) == evicted {
+			a.setVGPUState(ctx, np, st, "False", v1alpha1.ReasonResetting,
+				"waiting for a new vgpu-manager pod (old UID still Ready)")
+			return
+		}
+		if err := a.setAnnotation(np, v1alpha1.VGPUChangeStateAnnotation, vgpuChangeStateWaitingVFs); err != nil {
+			a.setVGPUState(ctx, np, st, "False", v1alpha1.ReasonVGPUFailed, fmt.Sprintf("recording the vGPU swap state: %v", err))
+			return
+		}
+		a.setVGPUState(ctx, np, st, "False", v1alpha1.ReasonResetting,
+			"vgpu-manager restarted; waiting for VFs to be recreated")
+	case vgpuChangeStateWaitingVFs:
+		for _, gpu := range gpus {
+			total, err := readSysfsInt(filepath.Join(sysBusPCIRoot, gpu.pci, "sriov_totalvfs"))
+			if err != nil || total == 0 {
+				a.setVGPUState(ctx, np, st, "False", v1alpha1.ReasonWaitingForVFs,
+					fmt.Sprintf("%s: sriov_totalvfs unavailable while waiting for the manager reset", gpu.pci))
+				return
+			}
+			num, err := readSysfsInt(filepath.Join(sysBusPCIRoot, gpu.pci, "sriov_numvfs"))
+			if err != nil || num < total {
+				a.setVGPUState(ctx, np, st, "False", v1alpha1.ReasonWaitingForVFs,
+					fmt.Sprintf("%s: %d/%d VFs recreated; waiting for the vgpu-manager", gpu.pci, num, total))
+				return
+			}
+			if vfs, err := gpuVFs(gpu.pci); err != nil || len(vfs) == 0 {
+				a.setVGPUState(ctx, np, st, "False", v1alpha1.ReasonWaitingForVFs,
+					fmt.Sprintf("%s: VFs not enumerated yet after the manager reset", gpu.pci))
+				return
+			}
+		}
+		pod, err := a.findVGPUManagerPod(ctx)
+		if err != nil {
+			a.setVGPUState(ctx, np, st, "False", v1alpha1.ReasonVGPUFailed, fmt.Sprintf("listing the vgpu-manager pod: %v", err))
+			return
+		}
+		if pod == nil {
+			a.setVGPUState(ctx, np, st, "False", v1alpha1.ReasonWaitingForVGPUManager,
+				"waiting for the restarted vgpu-manager pod to become Ready")
+			return
+		}
+		_, hasInstances, out, err := a.migState(ctx, pod)
+		if err != nil {
+			a.setVGPUState(ctx, np, st, "False", v1alpha1.ReasonVGPUFailed,
+				fmt.Sprintf("nvidia-smi mig -lgi: %v: %s", err, strings.TrimSpace(out)))
+			return
+		}
+		if hasInstances {
+			a.setVGPUState(ctx, np, st, "False", v1alpha1.ReasonWaitingForMIGReset,
+				"MIG instances are still present after the vgpu-manager restart; waiting for the driver unload to remove them")
+			return
+		}
+		a.vgpuInfos = nil
+		if err := a.setAnnotation(np, v1alpha1.VGPUChangeStateAnnotation, vgpuChangeStateConfiguring); err != nil {
+			a.setVGPUState(ctx, np, st, "False", v1alpha1.ReasonVGPUFailed, fmt.Sprintf("recording the vGPU swap state: %v", err))
+			return
+		}
+		a.setVGPUState(ctx, np, st, "False", v1alpha1.ReasonConfiguringVFs,
+			"VFs recreated and MIG reset; configuring the new vGPU type")
+	case vgpuChangeStateConfiguring:
+		// The normal configuration flow below owns this state.
+	default:
+		if err := a.setAnnotation(np, v1alpha1.VGPUChangeStateAnnotation, vgpuChangeStateDraining); err != nil {
+			a.setVGPUState(ctx, np, st, "False", v1alpha1.ReasonVGPUFailed, fmt.Sprintf("recording the vGPU swap state: %v", err))
+			return
+		}
+		a.setVGPUState(ctx, np, st, "False", v1alpha1.ReasonDraining,
+			"unknown vGPU swap state; restarting the drain")
+	}
+}
+
+// finishVGPUChange releases the swap window after the new type is configured:
+// uncordon first, then clear the swap annotations. If the uncordon fails the
+// annotations stay so the controller does not admit the next node.
+func (a *Agent) finishVGPUChange(ctx context.Context, np *v1alpha1.NodePrep) {
+	if np == nil {
+		return
+	}
+	if np.Annotations[v1alpha1.VGPUChangeAnnotation] == "" &&
+		np.Annotations[v1alpha1.VGPUChangeStateAnnotation] == "" &&
+		np.Annotations[v1alpha1.VGPUManagerEvictedAnnotation] == "" {
+		return
+	}
+	if err := a.uncordonAfterDrain(ctx, np); err != nil {
+		a.logf("vGPU change: uncordon before releasing the window failed: %v", err)
+		return
+	}
+	if err := a.removeAnnotations(ctx, np,
+		v1alpha1.VGPUChangeAnnotation,
+		v1alpha1.VGPUChangeStateAnnotation,
+		v1alpha1.VGPUManagerEvictedAnnotation); err != nil {
+		a.logf("vGPU change: clearing swap annotations failed: %v", err)
+	}
 }
 
 // setVGPUState patches status.vgpu and the VGPUConfigured condition. Both are

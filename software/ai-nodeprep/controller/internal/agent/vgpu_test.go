@@ -13,6 +13,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	clientfake "k8s.io/client-go/kubernetes/fake"
 
@@ -216,7 +217,7 @@ func TestParseCreatableTypes(t *testing.T) {
 // type, the rest are forced to 0.
 func TestReconcileVGPURegular(t *testing.T) {
 	root := vgpuRoots(t)
-	vfs := addVGPUGPU(t, root, "0000:b2:00.0", 4, 4, vgpuCreatableFixture, "999\n")
+	vfs := addVGPUGPU(t, root, "0000:b2:00.0", 4, 4, vgpuCreatableFixture, "0\n")
 	exec := &vgpuExec{inventory: vgpuSMIRegular}
 	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-1"}}
 	a, dyn := vgpuTestAgent(t, node, vgpuPodFixture(), exec.fn)
@@ -442,5 +443,129 @@ func TestReconcileVGPURegularIdempotent(t *testing.T) {
 		if got := readCurrent(t, vf); got != want {
 			t.Fatalf("%s = %q, want %q", vf, got, want)
 		}
+	}
+}
+
+func TestVGPUHasOtherType(t *testing.T) {
+	if vgpuHasOtherType(map[string]string{"a": "0", "b": "1542"}, 1542) {
+		t.Fatal("all desired/zero must not count as a change")
+	}
+	if !vgpuHasOtherType(map[string]string{"a": "1542", "b": "1575"}, 1542) {
+		t.Fatal("a different active type must count as a change")
+	}
+	if vgpuHasOtherType(map[string]string{"a": ""}, 1542) {
+		t.Fatal("empty reads must not count as a change")
+	}
+}
+
+// The type-swap flow: a different active type requires admission, drains,
+// evicts the per-node vgpu-manager, waits for the new manager and recreated
+// VFs, then hands over to the normal configuration flow.
+func TestVGPUTypeChangeSwap(t *testing.T) {
+	root := vgpuRoots(t)
+	vfs := addVGPUGPU(t, root, "0000:b2:00.0", 4, 4, vgpuCreatableFixture, "1542\n")
+	migCreated := false
+	exec := &vgpuExec{
+		inventory: vgpuSMIMIG,
+		migOut: func() string {
+			if migCreated {
+				return "GPU instance ID   Instance Name\n    1                 MIG 2g.48gb\n"
+			}
+			return "No MIG-enabled devices found.\n"
+		},
+		onExec: func(args []string) {
+			if strings.Join(args, " ") == "nvidia-smi mig -cgi 35,35 -C" {
+				migCreated = true
+			}
+		},
+	}
+	pod := vgpuPodFixture()
+	pod.UID = types.UID("old-uid")
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-1"}}
+	a, _ := vgpuTestAgent(t, node, pod, exec.fn)
+	drained := false
+	a.vgpuDrainFn = func(context.Context, *v1alpha1.NodePrep, *v1alpha1.NodePrepProfile) (bool, string, error) {
+		drained = true
+		return true, "node drain complete", nil
+	}
+	profile := vgpuProfile("DC-2-48C")
+	np := &v1alpha1.NodePrep{ObjectMeta: metav1.ObjectMeta{Name: "node-1"}}
+
+	// Detection without admission: mark the change and wait.
+	a.reconcileVGPU(context.Background(), np, profile, "boot-1")
+	if np.Annotations[v1alpha1.VGPUChangeAnnotation] != "DC-2-48C" {
+		t.Fatalf("change annotation = %v", np.Annotations)
+	}
+	if np.Status.VGPU == nil || np.Status.VGPU.State != v1alpha1.ReasonWaitingForAdmission {
+		t.Fatalf("admission wait state = %+v", np.Status.VGPU)
+	}
+	if drained {
+		t.Fatal("must not drain before admission")
+	}
+
+	// Admitted: drain, then evict the old manager.
+	np.Status.Conditions = []metav1.Condition{{
+		Type: v1alpha1.ConditionVGPUChangeAdmitted, Status: metav1.ConditionTrue,
+		Reason: v1alpha1.ReasonAdmitted, LastTransitionTime: metav1.Now(),
+	}}
+	a.reconcileVGPU(context.Background(), np, profile, "boot-1")
+	if !drained {
+		t.Fatal("admitted change must drain")
+	}
+	if got := np.Annotations[v1alpha1.VGPUChangeStateAnnotation]; got != vgpuChangeStateEvicting {
+		t.Fatalf("state = %q, want evicting (annotations=%v)", got, np.Annotations)
+	}
+	if got := np.Annotations[v1alpha1.VGPUManagerEvictedAnnotation]; got != "old-uid" {
+		t.Fatalf("evicted UID = %q", got)
+	}
+	if p, _ := a.findVGPUManagerPod(context.Background()); p != nil {
+		t.Fatalf("old manager pod still present: %s", p.Name)
+	}
+
+	// Old pod gone -> wait for a new manager.
+	a.reconcileVGPU(context.Background(), np, profile, "boot-1")
+	if got := np.Annotations[v1alpha1.VGPUChangeStateAnnotation]; got != vgpuChangeStateWaitingManager {
+		t.Fatalf("state = %q, want waiting-manager", got)
+	}
+
+	// New manager Ready -> wait for recreated VFs.
+	newPod := vgpuPodFixture()
+	newPod.Name = "vgpu-manager-new"
+	newPod.UID = types.UID("new-uid")
+	if _, err := a.client.CoreV1().Pods(vgpuManagerNamespace).Create(context.Background(), newPod, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	a.reconcileVGPU(context.Background(), np, profile, "boot-1")
+	if got := np.Annotations[v1alpha1.VGPUChangeStateAnnotation]; got != vgpuChangeStateWaitingVFs {
+		t.Fatalf("state = %q, want waiting-vfs", got)
+	}
+
+	// The reset cleared the VF types; the normal MIG flow may now run.
+	for _, vf := range vfs {
+		writeFile(t, filepath.Join(root, vf, vgpuCurrentFile), "0\n")
+	}
+	a.reconcileVGPU(context.Background(), np, profile, "boot-1")
+	if got := np.Annotations[v1alpha1.VGPUChangeStateAnnotation]; got != vgpuChangeStateConfiguring {
+		t.Fatalf("state = %q, want configuring", got)
+	}
+
+	// Normal MIG setup runs, then the next pass writes the type and releases
+	// the swap window.
+	a.reconcileVGPU(context.Background(), np, profile, "boot-1")
+	if np.Status.VGPU == nil || np.Status.VGPU.State != v1alpha1.ReasonConfiguringMIG || !migCreated {
+		t.Fatalf("MIG setup state = %+v created=%v", np.Status.VGPU, migCreated)
+	}
+	a.reconcileVGPU(context.Background(), np, profile, "boot-1")
+	if np.Status.VGPU == nil || np.Status.VGPU.State != v1alpha1.ReasonVGPUConfigured {
+		t.Fatalf("final state = %+v", np.Status.VGPU)
+	}
+	if np.Annotations[v1alpha1.VGPUChangeAnnotation] != "" || np.Annotations[v1alpha1.VGPUChangeStateAnnotation] != "" {
+		t.Fatalf("swap annotations not cleared: %v", np.Annotations)
+	}
+	if got := readCurrent(t, vfs[0]); got != "1575" {
+		t.Fatalf("VF0 after swap = %q, want 1575", got)
+	}
+	if got := readCurrent(t, vfs[2]); got != "0" {
+		t.Fatalf("VF2 after swap = %q, want 0", got)
 	}
 }

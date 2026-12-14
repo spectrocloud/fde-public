@@ -558,7 +558,60 @@ func (c *Controller) refreshAdmissionConditions(ctx context.Context, np *v1alpha
 		}
 	}
 	changed = c.refreshRebootAdmission(ctx, np, phase, pol, conds) || changed
+	changed = c.refreshVGPUChangeAdmission(ctx, np, conds) || changed
 	return changed
+}
+
+// refreshVGPUChangeAdmission serializes vGPU type swaps: exactly one node
+// carrying VGPUChangeAnnotation is admitted at a time. The holder keeps the
+// slot until its agent clears the annotation after the new type is configured.
+func (c *Controller) refreshVGPUChangeAdmission(ctx context.Context, np *v1alpha1.NodePrep, conds *[]metav1.Condition) bool {
+	if np.Annotations[v1alpha1.VGPUChangeAnnotation] == "" {
+		for i := range *conds {
+			if (*conds)[i].Type == v1alpha1.ConditionVGPUChangeAdmitted {
+				*conds = append((*conds)[:i], (*conds)[i+1:]...)
+				return true
+			}
+		}
+		return false
+	}
+	holder, err := c.vgpuChangeHolder(ctx)
+	if err != nil {
+		return k8sutil.SetCondition(conds, v1alpha1.ConditionVGPUChangeAdmitted, "False", "ChangeWindowCheckFailed",
+			fmt.Sprintf("cannot determine the vGPU type-swap window (%v); admission held", err), 0)
+	}
+	if holder == np.Name {
+		return k8sutil.SetCondition(conds, v1alpha1.ConditionVGPUChangeAdmitted, "True", v1alpha1.ReasonAdmitted,
+			"one-at-a-time vGPU type-swap window granted", 0)
+	}
+	return k8sutil.SetCondition(conds, v1alpha1.ConditionVGPUChangeAdmitted, "False", v1alpha1.ReasonChangeWindowBusy,
+		fmt.Sprintf("waiting for %s's vGPU type swap", holder), 0)
+}
+
+// vgpuChangeHolder returns the lexicographically first non-Failed NodePrep
+// annotated for a vGPU type swap.
+func (c *Controller) vgpuChangeHolder(ctx context.Context) (string, error) {
+	list, err := c.dyn.Resource(nodePrepsGVR).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return "", err
+	}
+	var candidates []string
+	for i := range list.Items {
+		item := &list.Items[i]
+		if item.GetAnnotations()[v1alpha1.VGPUChangeAnnotation] == "" {
+			continue
+		}
+		phase, _, _ := unstructured.NestedString(item.Object, "status", "phase")
+		if phase == string(v1alpha1.PhaseFailed) {
+			continue
+		}
+		candidates = append(candidates, item.GetName())
+	}
+	if len(candidates) == 0 {
+		return "", nil
+	}
+	sortStrings(candidates)
+	return candidates[0], nil
 }
 
 // refreshRebootAdmission implements the one-at-a-time Ready-origin reboot

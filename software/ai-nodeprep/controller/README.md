@@ -234,7 +234,13 @@ GPU, and needs the per-node `nvidia-vgpu-manager-daemonset` pod. It then:
    remaining VFs to `0`.
 
 State is reported on the `VGPUConfigured` condition and `status.vgpu`; waiting
-and failure states never change the phase or re-apply the taint. On
+and failure states never change the phase or re-apply the taint. A **vGPU type
+change** (an active VF carries a different type) is graceful and serialized
+across the fleet: only one node gets `VGPUChangeAdmitted=True`; it is drained,
+its per-node vgpu-manager pod is deleted (resetting VFs, the driver and MIG
+slices), the agent waits for a new Ready manager pod, recreated VFs and a clean
+MIG state, then runs the normal configuration and only then uncordons the
+node. The window advances when the node's swap annotations are cleared. On
 `VGPUConfigured=True`, the controller also labels the node
 `nvidia.com/gpu.deploy.sandbox-device-plugin=false`,
 `nvidia.com/gpu.deploy.sandbox-validator=false` and

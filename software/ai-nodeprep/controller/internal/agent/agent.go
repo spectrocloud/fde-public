@@ -47,6 +47,7 @@ type Agent struct {
 	restConfig    *rest.Config
 	podExecFn     podExecFunc
 	drainFn       drainFunc
+	vgpuDrainFn   drainFunc
 	evictPodFn    func(ctx context.Context, namespace, name string) error
 	nodeName      string
 	ns            string
@@ -244,6 +245,7 @@ func New(client kubernetes.Interface, dyn dynamic.Interface, restConfig *rest.Co
 	}
 	a.podExecFn = a.execPod
 	a.drainFn = a.drainNodeForReboot
+	a.vgpuDrainFn = a.drainNodeForVGPUChange
 	a.evictPodFn = a.evictPod
 	return a
 }
@@ -557,7 +559,9 @@ func (a *Agent) cycle(ctx context.Context, bootID string) {
 			np.Status.BootID = bootID
 			np.Status.Conditions = conds
 			a.clearReadyRebootAnnotation(ctx, np)
-			a.uncordonAfterDrain(ctx, np)
+			if err := a.uncordonAfterDrain(ctx, np); err != nil {
+				a.logf("uncordon after drain: %v", err)
+			}
 		}
 	}
 
@@ -665,7 +669,9 @@ func (a *Agent) cycle(ctx context.Context, bootID string) {
 		a.checkpointReboot(ctx)
 	case v1alpha1.PhaseReady:
 		a.pendingReboot = nil // goals met; the walk no longer owes a reboot
-		a.uncordonAfterDrain(ctx, np)
+		if err := a.uncordonAfterDrain(ctx, np); err != nil {
+			a.logf("uncordon after drain: %v", err)
+		}
 		a.clearReadyRebootAnnotation(ctx, np)
 		a.verifyReady(ctx, np, profile, bootID)
 		a.reconcileVGPU(ctx, np, profile, bootID)

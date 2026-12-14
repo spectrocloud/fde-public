@@ -219,3 +219,49 @@ func TestRefreshRebootAdmissionRebootDelay(t *testing.T) {
 		t.Fatalf("rebooting holder must stay admitted: %q %+v", got, conds)
 	}
 }
+
+func TestRefreshVGPUChangeAdmission(t *testing.T) {
+	ctx := context.Background()
+	npA := &v1alpha1.NodePrep{ObjectMeta: metav1.ObjectMeta{
+		Name:        "node-a",
+		Annotations: map[string]string{v1alpha1.VGPUChangeAnnotation: "DC-2-48C"},
+	}}
+	objA := nodeprepObject("node-a", string(v1alpha1.PhaseReady), false, false)
+	objA.SetAnnotations(map[string]string{v1alpha1.VGPUChangeAnnotation: "DC-2-48C"})
+	objB := nodeprepObject("node-b", string(v1alpha1.PhaseReady), false, false)
+	objB.SetAnnotations(map[string]string{v1alpha1.VGPUChangeAnnotation: "DC-2-48C"})
+	c := rebootAdmissionController(objA, objB)
+
+	var conds []metav1.Condition
+	c.refreshVGPUChangeAdmission(ctx, npA, &conds)
+	if got := conditionStatus(conds, v1alpha1.ConditionVGPUChangeAdmitted); got != "True" {
+		t.Fatalf("holder must be admitted, got %q %+v", got, conds)
+	}
+
+	npB := &v1alpha1.NodePrep{ObjectMeta: metav1.ObjectMeta{
+		Name:        "node-b",
+		Annotations: map[string]string{v1alpha1.VGPUChangeAnnotation: "DC-2-48C"},
+	}}
+	conds = nil
+	c.refreshVGPUChangeAdmission(ctx, npB, &conds)
+	if got := conditionStatus(conds, v1alpha1.ConditionVGPUChangeAdmitted); got != "False" || conds[0].Reason != v1alpha1.ReasonChangeWindowBusy {
+		t.Fatalf("peer must be held, got %q %+v", got, conds)
+	}
+
+	// A Failed annotated node does not hold the window.
+	objF := nodeprepObject("node-0", string(v1alpha1.PhaseFailed), false, false)
+	objF.SetAnnotations(map[string]string{v1alpha1.VGPUChangeAnnotation: "DC-2-48C"})
+	c = rebootAdmissionController(objF, objB)
+	conds = nil
+	c.refreshVGPUChangeAdmission(ctx, npB, &conds)
+	if got := conditionStatus(conds, v1alpha1.ConditionVGPUChangeAdmitted); got != "True" {
+		t.Fatalf("failed node must not hold the window, got %q %+v", got, conds)
+	}
+
+	// No annotation: stale condition removed.
+	plain := &v1alpha1.NodePrep{ObjectMeta: metav1.ObjectMeta{Name: "node-c"}}
+	conds = []metav1.Condition{{Type: v1alpha1.ConditionVGPUChangeAdmitted, Status: metav1.ConditionTrue}}
+	if !c.refreshVGPUChangeAdmission(ctx, plain, &conds) || len(conds) != 0 {
+		t.Fatalf("stale vGPU change condition not removed: %+v", conds)
+	}
+}

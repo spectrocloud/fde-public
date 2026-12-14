@@ -278,8 +278,12 @@ spec:
                         nvidia driver; the agent waits for the VFs after the
                         node taint is released, prepares MIG when the selected
                         type requires it, and writes the vGPU type to the first
-                        VFs. Non-GPU device IDs still go through the vfio-pci
-                        step. On success the controller sets the node labels
+                        VFs. A vGPU type change is graceful and one node at a
+                        time: drain, evict the per-node vgpu-manager to reset
+                        VFs/driver/MIG, wait for the new manager and recreated
+                        VFs, configure, then uncordon. Non-GPU device IDs still
+                        go through the vfio-pci step. On success the controller
+                        sets the node labels
                         nvidia.com/gpu.deploy.sandbox-device-plugin,
                         nvidia.com/gpu.deploy.sandbox-validator and
                         nvidia.com/gpu.deploy.vgpu-device-manager to "false".

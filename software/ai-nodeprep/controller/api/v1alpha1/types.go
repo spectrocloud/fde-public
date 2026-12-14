@@ -58,6 +58,16 @@ const (
 	// unschedulable flag itself. Only then does it uncordon after the reboot;
 	// an operator-cordoned node stays cordoned.
 	DrainCordonedAnnotation = "nodeprep.spectrocloud.com/drain-cordoned"
+	// VGPUChangeAnnotation marks a node whose configured vGPU type differs
+	// from the profile and is waiting to swap. Its value is the desired type;
+	// the controller admits one such node at a time.
+	VGPUChangeAnnotation = "nodeprep.spectrocloud.com/vgpu-change"
+	// VGPUChangeStateAnnotation tracks the swap: draining, waiting-manager,
+	// waiting-vfs, configuring.
+	VGPUChangeStateAnnotation = "nodeprep.spectrocloud.com/vgpu-change-state"
+	// VGPUManagerEvictedAnnotation records the UID of the vgpu-manager pod
+	// the agent deleted, so it can wait for a genuinely new pod.
+	VGPUManagerEvictedAnnotation = "nodeprep.spectrocloud.com/vgpu-manager-evicted"
 )
 
 // Phase is the coarse lifecycle state (design §5.2, figure 3). The names map
@@ -109,6 +119,10 @@ const (
 	// (setvGPUs=true): waiting for VFs, configuring MIG, configuring VFs, or
 	// configured. It never changes the phase or re-applies the taint.
 	ConditionVGPUConfigured = "VGPUConfigured"
+	// ConditionVGPUChangeAdmitted serializes vGPU type swaps: exactly one
+	// annotated node gets True and performs drain → vgpu-manager eviction →
+	// VF recreation → type configuration before the next node is admitted.
+	ConditionVGPUChangeAdmitted = "VGPUChangeAdmitted"
 	// ConditionColdRebootRequired is set True when the firmware has
 	// committed the requested SR-IOV NV but a warm reboot did not expose
 	// it (sriov_totalvfs still short): the walk halts its reboot cycle and
@@ -132,6 +146,12 @@ const (
 	ReasonRebootDelay      = "RebootDelay"
 	ReasonInvalidPolicy    = "InvalidPolicy"
 	ReasonNotApplicable    = "NotApplicable"
+	// vGPU change reasons.
+	ReasonChangeWindowBusy    = "ChangeWindowBusy"
+	ReasonWaitingForAdmission = "WaitingForAdmission"
+	ReasonDraining            = "Draining"
+	ReasonResetting           = "Resetting"
+	ReasonWaitingForMIGReset  = "WaitingForMIGReset"
 	// vGPU orchestration reasons.
 	ReasonWaitingForTaint       = "WaitingForTaint"
 	ReasonWaitingForHostDriver  = "WaitingForHostDriver"

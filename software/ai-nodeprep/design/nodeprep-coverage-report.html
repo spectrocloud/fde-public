@@ -2530,6 +2530,16 @@
    <code>nvidia.com/gpu.deploy.sandbox-device-plugin</code>,
    <code>nvidia.com/gpu.deploy.sandbox-validator</code> and
    <code>nvidia.com/gpu.deploy.vgpu-device-manager</code> to <code>"false"</code> on the node.</p>
+<p><b>vGPU type swapping.</b> When an active VF carries a type other than the profile's
+   <code>vGPUType</code>, the agent records <code>vgpu-change</code> and waits for the controller's
+   one-at-a-time <code>VGPUChangeAdmitted</code> window. The admitted node is drained, its per-node
+   <code>nvidia-vgpu-manager</code> pod is deleted (triggering VF deletion, driver unload and MIG
+   slice removal), and the agent waits for a new Ready manager pod, recreated VFs and a clean MIG
+   state before running the normal configuration. The swap state is persisted in annotations
+   (<code>draining</code> → <code>evicting</code> → <code>waiting-manager</code> →
+   <code>waiting-vfs</code> → <code>configuring</code>) so an agent restart resumes it. The node is
+   uncordoned only after the new types are set; clearing the swap annotations then admits the next
+   node.</p>
 <div class="callout ok">
   <p><b>Live vGPU evidence</b> (bm-a-rtx6k-2, 2× RTX PRO 6000 Blackwell 96 GB, 48 VFs each):
      <code>vGPUType: DC-48C</code> resolved through <code>nvidia-smi vgpu -s -v</code> (Type ID 1542,

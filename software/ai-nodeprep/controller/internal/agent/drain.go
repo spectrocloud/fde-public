@@ -26,6 +26,14 @@ import (
 // policy.rebootDelay is enforced by the controller between nodes.
 
 func (a *Agent) drainNodeForReboot(ctx context.Context, np *v1alpha1.NodePrep, profile *v1alpha1.NodePrepProfile) (bool, string, error) {
+	return a.drainNodeFor(ctx, np, profile, "serialized reboot")
+}
+
+func (a *Agent) drainNodeForVGPUChange(ctx context.Context, np *v1alpha1.NodePrep, profile *v1alpha1.NodePrepProfile) (bool, string, error) {
+	return a.drainNodeFor(ctx, np, profile, "vGPU type change")
+}
+
+func (a *Agent) drainNodeFor(ctx context.Context, np *v1alpha1.NodePrep, profile *v1alpha1.NodePrepProfile, purpose string) (bool, string, error) {
 	timeout, err := profile.Spec.Policy.DrainTimeoutDuration()
 	if err != nil {
 		return false, "", err
@@ -58,7 +66,7 @@ func (a *Agent) drainNodeForReboot(ctx context.Context, np *v1alpha1.NodePrep, p
 		if _, err := a.client.CoreV1().Nodes().Patch(ctx, a.nodeName, types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
 			return false, "", fmt.Errorf("cordoning node: %w", err)
 		}
-		a.emit(ctx, corev1.EventTypeNormal, "NodeCordoned", "node cordoned for the serialized reboot drain")
+		a.emit(ctx, corev1.EventTypeNormal, "NodeCordoned", "node cordoned for the "+purpose+"")
 	}
 
 	pods, err := a.client.CoreV1().Pods("").List(ctx, metav1.ListOptions{FieldSelector: "spec.nodeName=" + a.nodeName})
@@ -110,13 +118,13 @@ func (a *Agent) drainNodeForReboot(ctx context.Context, np *v1alpha1.NodePrep, p
 	if timeout > 0 {
 		elapsed := time.Since(started)
 		if elapsed >= timeout {
-			msg := fmt.Sprintf("drain timed out after %s: %s; proceeding with the serialized reboot", timeout, remainingNote)
+			msg := fmt.Sprintf("drain timed out after %s: %s; proceeding with the "+purpose, timeout, remainingNote)
 			a.emit(ctx, corev1.EventTypeWarning, "DrainTimeout", msg)
 			return true, msg, nil
 		}
-		return false, fmt.Sprintf("draining before serialized reboot: %s; timeout in %s", remainingNote, (timeout - elapsed).Round(time.Second)), nil
+		return false, fmt.Sprintf("draining before "+purpose+": %s; timeout in %s", remainingNote, (timeout - elapsed).Round(time.Second)), nil
 	}
-	return false, "draining before serialized reboot: " + remainingNote, nil
+	return false, "draining before " + purpose + ": " + remainingNote, nil
 }
 
 // skipDrainPod reports whether a pod must be left alone by the drain.
@@ -166,36 +174,34 @@ func firstN(list []string, n int) []string {
 // uncordonAfterDrain restores schedulability after the serialized reboot, but
 // only if this agent cordoned the node. Operator-cordoned nodes stay cordoned;
 // the drain annotations are cleared either way.
-func (a *Agent) uncordonAfterDrain(ctx context.Context, np *v1alpha1.NodePrep) {
+func (a *Agent) uncordonAfterDrain(ctx context.Context, np *v1alpha1.NodePrep) error {
 	if np == nil {
-		return
+		return nil
 	}
 	_, started := np.Annotations[v1alpha1.DrainStartedAnnotation]
 	cordoned := np.Annotations[v1alpha1.DrainCordonedAnnotation] == "true"
 	if !started && !cordoned {
-		return
+		return nil
 	}
 	if cordoned {
 		node, err := a.client.CoreV1().Nodes().Get(ctx, a.nodeName, metav1.GetOptions{})
 		if err != nil {
-			a.logf("uncordon after drain: reading node: %v", err)
-			return
+			return fmt.Errorf("reading node: %w", err)
 		}
 		if node.Spec.Unschedulable {
 			patch := []byte(`{"spec":{"unschedulable":false}}`)
 			if _, err := a.client.CoreV1().Nodes().Patch(ctx, a.nodeName, types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
-				a.logf("uncordon after drain: patching node: %v", err)
-				return // retry on the next pass
+				return fmt.Errorf("patching node: %w", err)
 			}
 			a.emit(ctx, corev1.EventTypeNormal, "NodeUncordoned", "node uncordoned after the serialized reboot drain")
 		}
 	}
-	a.removeAnnotations(ctx, np, v1alpha1.DrainStartedAnnotation, v1alpha1.DrainCordonedAnnotation)
+	return a.removeAnnotations(ctx, np, v1alpha1.DrainStartedAnnotation, v1alpha1.DrainCordonedAnnotation)
 }
 
-func (a *Agent) removeAnnotations(ctx context.Context, np *v1alpha1.NodePrep, keys ...string) {
+func (a *Agent) removeAnnotations(ctx context.Context, np *v1alpha1.NodePrep, keys ...string) error {
 	if np == nil || len(keys) == 0 {
-		return
+		return nil
 	}
 	ann := map[string]interface{}{}
 	for _, k := range keys {
@@ -203,12 +209,13 @@ func (a *Agent) removeAnnotations(ctx context.Context, np *v1alpha1.NodePrep, ke
 	}
 	patch, _ := json.Marshal(map[string]interface{}{"metadata": map[string]interface{}{"annotations": ann}})
 	if _, err := a.dyn.Resource(nodePrepsGVR).Patch(ctx, a.nodeName, types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
-		a.logf("drain annotation cleanup failed: %v", err)
-		return
+		a.logf("annotation cleanup failed: %v", err)
+		return err
 	}
 	for _, k := range keys {
 		delete(np.Annotations, k)
 	}
+	return nil
 }
 
 // evictPod is the production eviction implementation (PodDisruptionBudget
