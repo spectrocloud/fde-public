@@ -61,7 +61,7 @@ spec:
   northSouth: # LINKTYPE_NS=2, NUMVF_NS=16; offloadEngine=false leaves DPUs alone
     linkType: Ethernet
     numVFs: 16
-    offloadEngine: false # true = flash + configure DPUs (VFs when numVFs > 0)
+    offloadEngine: false # true = flash + configure DPUs (VFs when numVFs > 0); DPU firmware config also needs policy.controlDPU=true
 
   rails: # rails_pciaddr in the bash script
     - rail: r0
@@ -93,6 +93,11 @@ spec:
     mlnxInterfaceMgr: wait # two-condition gate (script + hardware)
 
   policy:
+    # DPU firmware configuration gate: mlxconfig only configures a DPU
+    # function when northSouth.offloadEngine=true AND controlDPU=true.
+    # offloadEngine=false (as in this sample) leaves DPUs alone regardless.
+    # Default false.
+    controlDPU: false
     capiPause: false # pause the CAPI Machine while prepping
     workerRoleLabel: manage # demote at Finalizing, restore at Ready
     labelCompat: false # set to "true" to migrate a cluster using the legacy spectrocloud.com/nodeprep label
