@@ -27,6 +27,13 @@ const (
 	TaintKey = "spectrocloud.com/nodeprep"
 	// WorkerRoleLabel is demoted entering Finalizing, restored at Ready (design §6.3).
 	WorkerRoleLabel = "node-role.kubernetes.io/worker"
+	// vGPU success labels disable the GPU-operator components that must not
+	// run on an SR-IOV vGPU node once the VFs carry a vGPU type. The
+	// controller applies them when VGPUConfigured=True.
+	VGPUSandboxDevicePluginLabel = "nvidia.com/gpu.deploy.sandbox-device-plugin"
+	VGPUSandboxValidatorLabel    = "nvidia.com/gpu.deploy.sandbox-validator"
+	VGPUVGPUDeviceManagerLabel   = "nvidia.com/gpu.deploy.vgpu-device-manager"
+	VGPULabelValue               = "false"
 	// ControlPlaneTaintKey is kubeadm's CP taint; its absence marks a CP
 	// node as expected to execute workloads, so the worker-role label
 	// choreography reaches it too (see WorkerLabelApplies).
@@ -35,6 +42,32 @@ const (
 	ResumeAnnotation = "nodeprep.spectrocloud.com/resume"
 	// CAPAPauseAnnotation pauses the CAPI Machine owning a node (design §6.3).
 	CAPAPauseAnnotation = "cluster.x-k8s.io/paused"
+	// ReadyRebootAnnotation marks a NodePrep whose re-walk started from
+	// Ready and may need a reboot to remove iommu=pt. The controller admits
+	// one such node at a time through ConditionRebootAdmitted; the agent
+	// clears the annotation after the reboot (or when it reaches Ready).
+	ReadyRebootAnnotation = "nodeprep.spectrocloud.com/ready-reboot"
+	// RebootCompletedAnnotation records when a serialized reboot completed
+	// (boot_id changed). policy.rebootDelay holds the next node back for that
+	// long, letting workloads on the rebooted node stabilize first.
+	RebootCompletedAnnotation = "nodeprep.spectrocloud.com/reboot-completed-at"
+	// DrainStartedAnnotation records when the agent began draining a node for
+	// a serialized reboot. policy.drainTimeout is measured from it.
+	DrainStartedAnnotation = "nodeprep.spectrocloud.com/drain-started-at"
+	// DrainCordonedAnnotation is "true" when the agent set the node's
+	// unschedulable flag itself. Only then does it uncordon after the reboot;
+	// an operator-cordoned node stays cordoned.
+	DrainCordonedAnnotation = "nodeprep.spectrocloud.com/drain-cordoned"
+	// VGPUChangeAnnotation marks a node whose configured vGPU type differs
+	// from the profile and is waiting to swap. Its value is the desired type;
+	// the controller admits one such node at a time.
+	VGPUChangeAnnotation = "nodeprep.spectrocloud.com/vgpu-change"
+	// VGPUChangeStateAnnotation tracks the swap: draining, waiting-manager,
+	// waiting-vfs, configuring.
+	VGPUChangeStateAnnotation = "nodeprep.spectrocloud.com/vgpu-change-state"
+	// VGPUManagerEvictedAnnotation records the UID of the vgpu-manager pod
+	// the agent deleted, so it can wait for a genuinely new pod.
+	VGPUManagerEvictedAnnotation = "nodeprep.spectrocloud.com/vgpu-manager-evicted"
 )
 
 // Phase is the coarse lifecycle state (design §5.2, figure 3). The names map
@@ -79,6 +112,17 @@ const (
 	ConditionBootVerified        = "BootVerified"
 	ConditionFlashAdmitted       = "FlashAdmitted"
 	ConditionMaintenanceAdmitted = "MaintenanceAdmitted"
+	// ConditionRebootAdmitted serializes the iommu=pt-removal reboot of
+	// nodes that were Ready: exactly one annotated NodePrep gets True.
+	ConditionRebootAdmitted = "RebootAdmitted"
+	// ConditionVGPUConfigured reports the post-Ready vGPU orchestration state
+	// (setvGPUs=true): waiting for VFs, configuring MIG, configuring VFs, or
+	// configured. It never changes the phase or re-applies the taint.
+	ConditionVGPUConfigured = "VGPUConfigured"
+	// ConditionVGPUChangeAdmitted serializes vGPU type swaps: exactly one
+	// annotated node gets True and performs drain → vgpu-manager eviction →
+	// VF recreation → type configuration before the next node is admitted.
+	ConditionVGPUChangeAdmitted = "VGPUChangeAdmitted"
 	// ConditionColdRebootRequired is set True when the firmware has
 	// committed the requested SR-IOV NV but a warm reboot did not expose
 	// it (sriov_totalvfs still short): the walk halts its reboot cycle and
@@ -97,6 +141,28 @@ const (
 	ReasonVerified      = "Verified"
 	ReasonPending       = "Pending"
 	ReasonDriftDetected = "DriftDetected"
+	// Reboot admission reasons.
+	ReasonRebootWindowBusy = "RebootWindowBusy"
+	ReasonRebootDelay      = "RebootDelay"
+	ReasonInvalidPolicy    = "InvalidPolicy"
+	ReasonNotApplicable    = "NotApplicable"
+	// vGPU change reasons.
+	ReasonChangeWindowBusy    = "ChangeWindowBusy"
+	ReasonWaitingForAdmission = "WaitingForAdmission"
+	ReasonDraining            = "Draining"
+	ReasonResetting           = "Resetting"
+	ReasonWaitingForMIGReset  = "WaitingForMIGReset"
+	ReasonMissingDeviceIDs    = "MissingDeviceIDs"
+	// vGPU orchestration reasons.
+	ReasonWaitingForTaint       = "WaitingForTaint"
+	ReasonWaitingForHostDriver  = "WaitingForHostDriver"
+	ReasonWaitingForVFs         = "WaitingForVFs"
+	ReasonWaitingForVGPUManager = "WaitingForVGPUManager"
+	ReasonConfiguringMIG        = "ConfiguringMIG"
+	ReasonConfiguringVFs        = "ConfiguringVFs"
+	ReasonVGPUConfigured        = "Configured"
+	ReasonVGPUUnsupported       = "Unsupported"
+	ReasonVGPUFailed            = "Failed"
 )
 
 // RebootRequired reasons (design §5.2).
@@ -155,13 +221,38 @@ type DevicePassthroughSpec struct {
 	// applied to a fleet with heterogeneous hardware.
 	DeviceIDs []string `json:"deviceIDs,omitempty"`
 	// IommuPassthrough adds iommu=pt to the managed kernel command line even
-	// when the running kernel already has an active IOMMU. false/omitted (the
-	// default) leaves the IOMMU mode alone; the agent still stages iommu=pt
-	// automatically when VFs are requested or when passthrough needs an
-	// inactive IOMMU enabled. The parameter is staged with the other grub
-	// parameters during provisioning, before the provisioning stage's first
-	// reboot request, so a fresh node's first boot carries it.
+	// when the running kernel already has an active IOMMU. When false and
+	// the section is enabled, iommu=pt is actively removed from the managed
+	// grub drop-in (and a reboot requested if the running kernel still has
+	// it). Omitted leaves the IOMMU mode alone when the section is disabled;
+	// the agent still stages iommu=pt automatically for VFs unless the
+	// enabled section explicitly sets this false. The parameter is staged
+	// during provisioning, before the provisioning stage's first reboot
+	// request, so a fresh node's first boot carries it.
 	IommuPassthrough bool `json:"iommuPassthrough,omitempty"`
+	// SetVGPUs turns the section into NVIDIA vGPU orchestration for the
+	// selected GPUs instead of vfio-pci assignment. The vgpu-manager creates
+	// the VFs and leaves them on the nvidia driver; the agent waits for the
+	// VFs, prepares MIG when the selected type requires it, and writes the
+	// vGPU type to the first VFs. Non-GPU device IDs in DeviceIDs still go
+	// through the vfio-pci step.
+	SetVGPUs bool `json:"setvGPUs,omitempty"`
+	// VGPUType is the vGPU type shorthand to configure, e.g. DC-48C or
+	// DC-2-48C. It must match the last whitespace-separated token of a name
+	// in the VFs' creatable_vgpu_types list.
+	VGPUType string `json:"vGPUType,omitempty"`
+}
+
+// SuppressIOMMUPassthrough reports whether the enabled section explicitly
+// forbids iommu=pt. Disabled/absent sections leave the IOMMU mode alone.
+func (d DevicePassthroughSpec) SuppressIOMMUPassthrough() bool {
+	return d.Enabled && !d.IommuPassthrough
+}
+
+// VGPUOn reports whether vGPU orchestration is requested. It still requires
+// a non-empty VGPUType to do anything.
+func (d DevicePassthroughSpec) VGPUOn() bool {
+	return d.Enabled && d.SetVGPUs
 }
 
 // On reports whether passthrough preparation is requested with at least one
@@ -378,6 +469,14 @@ type PolicySpec struct {
 	TaintEnabled *bool `json:"taintEnabled,omitempty"`
 	// RebootEnabled defaults to false; the agent also requires -allow-reboot.
 	RebootEnabled *bool `json:"rebootEnabled,omitempty"`
+	// RebootDelay is a Go duration (e.g. "5m") between one serialized reboot
+	// completing and the next Ready-origin node being admitted. It gives
+	// workloads on the rebooted node time to stabilize. Empty/0 = no delay.
+	RebootDelay string `json:"rebootDelay,omitempty"`
+	// DrainTimeout is a Go duration (e.g. "10m") bounding the pre-reboot
+	// drain of a serialized reboot. When it elapses the reboot proceeds with
+	// a warning even if pods remain. Empty = wait for the drain indefinitely.
+	DrainTimeout string `json:"drainTimeout,omitempty"`
 	// HostMutations defaults to false: v0.1 steps are detect-only unless the
 	// agent runs with -host-mutations (design: experimental gate).
 	HostMutations *bool `json:"hostMutations,omitempty"`
@@ -455,6 +554,26 @@ type StepStatus struct {
 	Message     string       `json:"message,omitempty"`
 }
 
+// VGPUStatus is the post-Ready vGPU orchestration state (setvGPUs=true).
+type VGPUStatus struct {
+	// Type is the configured vGPU shorthand (e.g. DC-48C).
+	Type string `json:"type,omitempty"`
+	// State is the current stage: WaitingForTaint, WaitingForVFs,
+	// WaitingForVGPUManager, ConfiguringMIG, ConfiguringVFs, Configured,
+	// Unsupported, Failed.
+	State string `json:"state,omitempty"`
+	// DesiredInstances is the number of VFs per GPU that should carry the
+	// type (nvidia-smi's Max Instances for the selected type).
+	DesiredInstances int `json:"desiredInstances,omitempty"`
+	// ConfiguredVFs lists the VF BDFs written with the type.
+	ConfiguredVFs []string `json:"configuredVFs,omitempty"`
+	// MIGProfileID is the GPU Instance Profile ID used for MIG-backed
+	// types (0 for regular vGPU types).
+	MIGProfileID int `json:"migProfileID,omitempty"`
+	// Message explains the state and carries command errors.
+	Message string `json:"message,omitempty"`
+}
+
 type NicStatus struct {
 	PCI       string `json:"pci,omitempty"`     // 0000:05:00.0
 	Fn        string `json:"fn,omitempty"`      // 05:00 (bash rail key form)
@@ -476,6 +595,9 @@ type GpuStatus struct {
 	Name      string `json:"name,omitempty"`
 	LinkWidth string `json:"linkWidth,omitempty"`
 	LinkSpeed string `json:"linkSpeed,omitempty"`
+	// Virtual marks an SR-IOV VF of a GPU (the vGPU-capable functions the
+	// vgpu-manager creates). Physical GPUs have it false.
+	Virtual bool `json:"virtual,omitempty"`
 }
 
 type NodePrepStatus struct {
@@ -487,4 +609,5 @@ type NodePrepStatus struct {
 	Steps                     []StepStatus       `json:"steps,omitempty"`
 	Nics                      []NicStatus        `json:"nics,omitempty"`
 	Gpus                      []GpuStatus        `json:"gpus,omitempty"`
+	VGPU                      *VGPUStatus        `json:"vgpu,omitempty"`
 }

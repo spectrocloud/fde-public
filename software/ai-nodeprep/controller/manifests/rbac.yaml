@@ -67,7 +67,7 @@ rules:
     verbs: [create]
   - apiGroups: [""]
     resources: [nodes]
-    verbs: [get, list, watch]
+    verbs: [get, list, watch, update, patch]
   # 0.1.62 device-plugin bounce: at the walk's Ready flip the agent deletes
   # this node's network-operator-sriov-device-plugin pod (nvidia-network-
   # operator namespace) so the DaemonSet recreates it against the settled
@@ -75,6 +75,18 @@ rules:
   - apiGroups: [""]
     resources: [pods]
     verbs: [get, list, delete]
+  # 1.2.2 vGPU orchestration: the agent execs nvidia-smi in the per-node
+  # nvidia-vgpu-manager pod (gpu-operator namespace) to inventory vGPU types,
+  # enable MIG and create GPU instances. It only targets the pod on its own
+  # node.
+  - apiGroups: [""]
+    resources: [pods/exec]
+    verbs: [create]
+  # Serialized-reboot drain: cordon/uncordon the node and evict controlled
+  # pods through the Eviction API (PDB-aware).
+  - apiGroups: [""]
+    resources: [pods/eviction]
+    verbs: [create]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

@@ -294,3 +294,29 @@ func TestWorkerLabelApplies(t *testing.T) {
 		t.Error("CP taint without NoSchedule must not gate the label")
 	}
 }
+
+func TestHeldForReboot(t *testing.T) {
+	if HeldForReboot(nil) {
+		t.Fatal("nil NodePrep is not held")
+	}
+	np := &v1alpha1.NodePrep{}
+	if HeldForReboot(np) {
+		t.Fatal("empty NodePrep is not held")
+	}
+	np.Annotations = map[string]string{v1alpha1.ReadyRebootAnnotation: "pending"}
+	if !HeldForReboot(np) {
+		t.Fatal("ready-reboot annotation must count as held")
+	}
+	np = &v1alpha1.NodePrep{}
+	np.Status.Conditions = []metav1.Condition{{
+		Type: v1alpha1.ConditionRebootRequired, Status: metav1.ConditionTrue,
+		Reason: v1alpha1.RebootDocaInstalled, LastTransitionTime: metav1.Now(),
+	}}
+	if !HeldForReboot(np) {
+		t.Fatal("RebootRequired=True must count as held")
+	}
+	np.Status.Conditions[0].Status = metav1.ConditionFalse
+	if HeldForReboot(np) {
+		t.Fatal("RebootRequired=False is not held")
+	}
+}

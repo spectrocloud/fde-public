@@ -42,7 +42,7 @@ func TestVfIdentityRejectsBadGUID(t *testing.T) {
 }
 
 func TestRenderGrubDropin(t *testing.T) {
-	got := renderGrubDropin([]string{"intel_iommu=on", "iommu=pt"})
+	got := renderGrubDropin([]string{"intel_iommu=on", "iommu=pt"}, nil)
 	want := `GRUB_CMDLINE_LINUX=" $GRUB_CMDLINE_LINUX "
 GRUB_CMDLINE_LINUX="$(printf '%s' "$GRUB_CMDLINE_LINUX" | sed -E 's/(^|[[:space:]])intel_iommu=[^[:space:]]*//g;s/(^|[[:space:]])iommu=[^[:space:]]*//g')"
 GRUB_CMDLINE_LINUX="$GRUB_CMDLINE_LINUX intel_iommu=on iommu=pt"
@@ -52,9 +52,15 @@ GRUB_CMDLINE_LINUX="$(echo "$GRUB_CMDLINE_LINUX" | xargs)"
 		t.Errorf("drop-in mismatch:\ngot:\n%s\nwant:\n%s", got, want)
 	}
 	// Single key: no separator after the one sed expression.
-	got = renderGrubDropin([]string{"iommu=pt"})
+	got = renderGrubDropin([]string{"iommu=pt"}, nil)
 	if !strings.Contains(got, `sed -E 's/(^|[[:space:]])iommu=[^[:space:]]*//g')`) {
 		t.Errorf("single-key sed terminator wrong:\n%s", got)
+	}
+	// Exact-token removal for iommuPassthrough=false: it must not strip
+	// other iommu= parameters, only the literal iommu=pt token.
+	got = renderGrubDropin(nil, []string{"iommu=pt"})
+	if !strings.Contains(got, `sed -E 's/(^|[[:space:]])iommu=pt([[:space:]]|$)/\1/g'`) {
+		t.Errorf("removal expression missing:\n%s", got)
 	}
 }
 

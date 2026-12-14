@@ -61,7 +61,7 @@ spec:
   northSouth: # LINKTYPE_NS=2, NUMVF_NS=16; offloadEngine=false leaves DPUs alone
     linkType: Ethernet
     numVFs: 16
-    offloadEngine: false # true = flash + configure DPUs (VFs when numVFs > 0)
+    offloadEngine: false # true = flash + configure DPUs (VFs when numVFs > 0); DPU firmware config also needs policy.controlDPU=true
 
   rails: # rails_pciaddr in the bash script
     - rail: r0
@@ -93,12 +93,25 @@ spec:
     mlnxInterfaceMgr: wait # two-condition gate (script + hardware)
 
   policy:
+    # DPU firmware configuration gate: mlxconfig only configures a DPU
+    # function when northSouth.offloadEngine=true AND controlDPU=true.
+    # offloadEngine=false (as in this sample) leaves DPUs alone regardless.
+    # Default false.
+    controlDPU: false
     capiPause: false # pause the CAPI Machine while prepping
     workerRoleLabel: manage # demote at Finalizing, restore at Ready
-    labelCompat: false # set to "true" to migrate a cluster using the legacy spectrocloud.com/nodeprep label
-    maxConcurrentFlashes: 1 # fleet flash window
+    # Fleet-wide flash window: maximum number of NODES in the Flashing phase
+    # at once (0 = unlimited). A node counts once regardless of how many
+    # NICs/DPUs it flashes; this is not a per-NIC limit.
+    maxConcurrentFlashes: 1
     disableACS: false
-    taintEnabled: true # default; shown for clarity
+    # Serialized Ready-origin reboots (iommu=pt removal): drain the node
+    # first, then wait rebootDelay after the previous node's reboot completes
+    # before admitting the next. drainTimeout bounds the drain; empty waits
+    # indefinitely.
+    #rebootDelay: 5m
+    #drainTimeout: 10m
+    taintEnabled: true # default; NoSchedule normally, PreferNoSchedule while the node is held for a reboot
     rebootEnabled: true # flip with the agent's -allow-reboot
     hostMutations: true # flip with the agent's -host-mutations
 
@@ -121,9 +134,20 @@ spec:
   # step skips and the devices stay on vfio-pci.
   #devicePassthrough:
   #  enabled: true
+  #  # Required for both vfio passthrough and vGPU: only PCI functions/GPUs
+  #  # whose vendor:device ID is listed here are managed. An empty list
+  #  # binds nothing and configures no vGPU.
   #  deviceIDs:
   #    - 10de:2bb5
   #  # Add iommu=pt to the managed grub parameters even when the IOMMU is
   #  # already active. Staged during provisioning, before the first reboot,
-  #  # so a fresh node boots with it. Default false.
+  #  # so a fresh node boots with it. Default false (which, with enabled=true,
+  #  # actively removes iommu=pt from the managed drop-in).
   #  iommuPassthrough: true
+  #  # vGPU mode (Ada+ GPUs with SR-IOV VFs): the vgpu-manager creates the
+  #  # VFs; the agent waits for them after the taint is lifted, prepares MIG
+  #  # when the type is MIG-backed, and writes the type to the first VFs.
+  #  # Only the GPUs selected by deviceIDs above are managed; setvGPUs
+  #  # without deviceIDs does nothing.
+  #  setvGPUs: true
+  #  vGPUType: DC-48C

@@ -106,11 +106,13 @@ func scanInventory(profile *v1alpha1.NodePrepProfile) (nics []v1alpha1.NicStatus
 			if !strings.HasPrefix(class, "0x03") {
 				continue
 			}
+			_, vfErr := os.Stat(base + "/physfn")
 			g := v1alpha1.GpuStatus{
 				PCI:       pci,
 				Name:      fmt.Sprintf("NVIDIA GPU (device %s)", mustDevice(base)),
 				LinkWidth: widthOf(base),
 				LinkSpeed: speedOf(base),
+				Virtual:   vfErr == nil,
 			}
 			gpus = append(gpus, g)
 		case "0x15b3": // Mellanox / NVIDIA Networking
@@ -150,6 +152,18 @@ func scanInventory(profile *v1alpha1.NodePrepProfile) (nics []v1alpha1.NicStatus
 		nics = append(nics, d.nicStatus())
 	}
 	return nics, gpus, mellanox, nil
+}
+
+// countGPUs splits the GPU status inventory into physical GPUs and vGPU VFs.
+func countGPUs(gpus []v1alpha1.GpuStatus) (physical, virtual int) {
+	for _, g := range gpus {
+		if g.Virtual {
+			virtual++
+		} else {
+			physical++
+		}
+	}
+	return physical, virtual
 }
 
 // nicStatus renders the status-view of one function.

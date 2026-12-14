@@ -239,11 +239,15 @@ func grubWantParams(profile *v1alpha1.NodePrepProfile) []string {
 	case "amd":
 		want = append(want, "amd_iommu=on")
 	}
-	// VFs requested: SRIOV needs the vendor IOMMU on and passthrough on the
+	// VFs requested: SR-IOV needs the vendor IOMMU on and passthrough on the
 	// next boot (bash fn_init_sw_stage L379-402), regardless of hostBoot.
 	// pci=realloc rides the same condition (Kevin, dsx-new): with VFs
 	// demanded the kernel must reallocate PCI BAR space or the VF BARs may
-	// not fit the firmware's MMIO reservations.
+	// not fit the firmware's MMIO reservations. An enabled devicePassthrough
+	// section with iommuPassthrough=false is the explicit master switch: it
+	// suppresses iommu=pt even for VF-demanding profiles.
+	dp := profile.Spec.DevicePassthrough
+	suppressPt := dp.SuppressIOMMUPassthrough()
 	if profile.Spec.EastWest.NumVFs > 0 || dpuNSVFs(profile) > 0 {
 		switch grubCPUVendor() {
 		case "intel":
@@ -251,7 +255,9 @@ func grubWantParams(profile *v1alpha1.NodePrepProfile) []string {
 		case "amd":
 			want = appendUnique(want, "amd_iommu=on")
 		}
-		want = appendUnique(want, "iommu=pt")
+		if !suppressPt {
+			want = appendUnique(want, "iommu=pt")
+		}
 		want = appendUnique(want, "pci=realloc")
 	}
 	// Explicit passthrough IOMMU mode: add iommu=pt even when the IOMMU is
@@ -259,7 +265,7 @@ func grubWantParams(profile *v1alpha1.NodePrepProfile) []string {
 	// when the IOMMU needs enabling). Gated on the section being enabled, but
 	// not on this node matching a device ID — one profile can cover a
 	// heterogeneous fleet.
-	if dp := profile.Spec.DevicePassthrough; dp.Enabled && dp.IommuPassthrough {
+	if dp.Enabled && dp.IommuPassthrough {
 		want = appendUnique(want, "iommu=pt")
 	}
 	// PCI passthrough needs the IOMMU too (KubeVirt host devices, 1.2.1).
@@ -269,14 +275,16 @@ func grubWantParams(profile *v1alpha1.NodePrepProfile) []string {
 	// pay a reboot for it. hostBoot.iommu=off is honoured: the passthrough
 	// step then reports the missing prerequisite instead of overriding an
 	// explicit operator choice.
-	if profile.Spec.DevicePassthrough.On() && !strings.EqualFold(hb.IOMMU, "off") && !iommuActive() {
+	if dp.On() && !strings.EqualFold(hb.IOMMU, "off") && !iommuActive() {
 		switch grubCPUVendor() {
 		case "intel":
 			want = appendUnique(want, "intel_iommu=on")
 		case "amd":
 			want = appendUnique(want, "amd_iommu=on")
 		}
-		want = appendUnique(want, "iommu=pt")
+		if !suppressPt {
+			want = appendUnique(want, "iommu=pt")
+		}
 	}
 	if hb.Hugepages.Pages1G > 0 {
 		want = append(want, "default_hugepagesz=1G", fmt.Sprintf("hugepagesz=1G"), fmt.Sprintf("hugepages=%d", hb.Hugepages.Pages1G))
@@ -313,12 +321,15 @@ func grubParamsStatus(a *Agent, want []string) (missingFromConfig, notRunning []
 
 // stageGrubDropin writes /etc/default/grub.d/90-nodeprep.cfg and regenerates
 // grub.cfg (the mutation half of the former stepGrubParams, folded into
-// aptPackages in 0.1.78).
-func (a *Agent) stageGrubDropin(want []string) error {
+// aptPackages in 0.1.78). remove lists exact tokens (e.g. iommu=pt) the
+// drop-in must strip from the inherited cmdline even though they are not
+// re-appended.
+func (a *Agent) stageGrubDropin(want, remove []string) error {
 	// The drop-in is idempotent by construction: every wanted key is sed-
-	// stripped from the inherited cmdline before being re-appended, so a
-	// re-run rewrites the same four lines (bash L418-432, verbatim shape).
-	dropin := renderGrubDropin(want)
+	// stripped from the inherited cmdline before being re-appended, and each
+	// exact removal token is stripped too, so a re-run rewrites the same
+	// lines.
+	dropin := renderGrubDropin(want, remove)
 	path := filepath.Join(a.hostEtcDir(), "default/grub.d/90-nodeprep.cfg")
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return fmt.Errorf("create grub.d: %v", err)
@@ -406,10 +417,11 @@ func grubLineHasParam(line, param string) bool {
 	return regexp.MustCompile(`(^|[\s"'])` + regexp.QuoteMeta(param) + `($|[\s"'])`).MatchString(line)
 }
 
-// renderGrubDropin assembles /etc/default/grub.d/90-nodeprep.cfg exactly as
-// bash L418-432: inherit the stock cmdline, sed-strip every managed key,
-// re-append the managed key=value pairs, xargs-trim.
-func renderGrubDropin(want []string) string {
+// renderGrubDropin assembles /etc/default/grub.d/90-nodeprep.cfg: inherit
+// the stock cmdline, sed-strip every managed key, strip each exact removal
+// token (iommu=pt when the profile forbids it), re-append the managed
+// key=value pairs, xargs-trim.
+func renderGrubDropin(want, remove []string) string {
 	clean := ""
 	for i, w := range want {
 		key := strings.SplitN(w, "=", 2)[0]
@@ -419,12 +431,28 @@ func renderGrubDropin(want []string) string {
 		}
 		clean += fmt.Sprintf("s/(^|[[:space:]])%s=[^[:space:]]*//g%s", key, sep)
 	}
+	removeExpr := ""
+	for i, r := range remove {
+		sep := ";"
+		if i == len(remove)-1 {
+			sep = ""
+		}
+		removeExpr += fmt.Sprintf("s/(^|[[:space:]])%s([[:space:]]|$)/\\1/g%s", regexp.QuoteMeta(r), sep)
+	}
 	pairs := strings.Join(want, " ")
-	return fmt.Sprintf(`GRUB_CMDLINE_LINUX=" $GRUB_CMDLINE_LINUX "
+	if removeExpr == "" {
+		return fmt.Sprintf(`GRUB_CMDLINE_LINUX=" $GRUB_CMDLINE_LINUX "
 GRUB_CMDLINE_LINUX="$(printf '%%s' "$GRUB_CMDLINE_LINUX" | sed -E '%s')"
 GRUB_CMDLINE_LINUX="$GRUB_CMDLINE_LINUX %s"
 GRUB_CMDLINE_LINUX="$(echo "$GRUB_CMDLINE_LINUX" | xargs)"
 `, clean, pairs)
+	}
+	return fmt.Sprintf(`GRUB_CMDLINE_LINUX=" $GRUB_CMDLINE_LINUX "
+GRUB_CMDLINE_LINUX="$(printf '%%s' "$GRUB_CMDLINE_LINUX" | sed -E '%s')"
+GRUB_CMDLINE_LINUX="$(printf '%%s' "$GRUB_CMDLINE_LINUX" | sed -E '%s')"
+GRUB_CMDLINE_LINUX="$GRUB_CMDLINE_LINUX %s"
+GRUB_CMDLINE_LINUX="$(echo "$GRUB_CMDLINE_LINUX" | xargs)"
+`, clean, removeExpr, pairs)
 }
 
 // ibCoreNetnsSysfs is the running module's parameter file (seam for tests —
@@ -613,13 +641,39 @@ func stepAptPackages(a *Agent, np *v1alpha1.NodePrep, profile *v1alpha1.NodePrep
 		grubWant = appendUnique(grubWant, "ib_core.netns_mode="+netnsMode)
 	}
 	grubMissing, grubNotRunning := grubParamsStatus(a, grubWant)
-	if !hasPkgs && netnsMode == "" && len(grubWant) == 0 {
+	// An enabled devicePassthrough section with iommuPassthrough=false must
+	// actively remove iommu=pt from the effective cmdline, even when it is
+	// not one of the wanted parameters (it may come from /etc/default/grub or
+	// an older nodeprep drop-in). The drop-in strips the exact token; a
+	// reboot is needed only when the running kernel still carries it.
+	var grubRemove []string
+	if profile.Spec.DevicePassthrough.SuppressIOMMUPassthrough() {
+		grubRemove = []string{"iommu=pt"}
+	}
+	dropinStale := false
+	if len(grubRemove) > 0 {
+		path := filepath.Join(a.hostEtcDir(), "default/grub.d/90-nodeprep.cfg")
+		desiredDropin := renderGrubDropin(grubWant, grubRemove)
+		currentDropin, dropinErr := os.ReadFile(path)
+		dropinStale = dropinErr != nil || string(currentDropin) != desiredDropin
+	}
+	removeRunning := false
+	for _, r := range grubRemove {
+		if grubParamInCmdline(r) {
+			removeRunning = true
+		}
+	}
+	needGrubWrite := len(grubMissing) > 0 || (len(grubRemove) > 0 && dropinStale)
+	if !hasPkgs && netnsMode == "" && len(grubWant) == 0 && !needGrubWrite && !removeRunning {
 		return v1alpha1.StepDone, "skipped: no DOCA deb or packages, rdmaNetnsMode or hostBoot parameters configured"
 	}
 	if !a.mutationsAllowed(profile) {
 		blocked := "package/modprobe changes"
 		if len(grubMissing) > 0 {
 			blocked += " and grub cmdline (" + strings.Join(grubMissing, " ") + ")"
+		}
+		if len(grubRemove) > 0 && (dropinStale || removeRunning) {
+			blocked += " and grub cmdline removal (" + strings.Join(grubRemove, " ") + ")"
 		}
 		return v1alpha1.StepBlocked, blocked + " require -host-mutations and policy.hostMutations"
 	}
@@ -733,14 +787,44 @@ func stepAptPackages(a *Agent, np *v1alpha1.NodePrep, profile *v1alpha1.NodePrep
 			return v1alpha1.StepFailed, "ib_core netns_mode staged but " + err.Error()
 		}
 	}
-	if len(grubMissing) > 0 {
+	if needGrubWrite {
 		// Staged BEFORE the reboot decision below: a fresh node's first
 		// reboot (the DOCA halt or the grub-change request) must already
 		// carry every managed parameter, including devicePassthrough's
-		// iommu=pt.
-		if err := a.stageGrubDropin(grubWant); err != nil {
+		// iommu=pt. The same write removes iommu=pt when the profile forbids
+		// it.
+		if err := a.stageGrubDropin(grubWant, grubRemove); err != nil {
 			return v1alpha1.StepFailed, err.Error()
 		}
+	}
+
+	// Removing iommu=pt from a node that was Ready before this re-walk needs
+	// a reboot. Serialize those reboots: the controller admits one annotated
+	// NodePrep at a time through RebootAdmitted, so a fleet-wide profile
+	// change cannot reboot every worker at once.
+	if removeRunning && np != nil && np.Annotations[v1alpha1.ReadyRebootAnnotation] != "" &&
+		k8sutil.ConditionStatus(np.Status.Conditions, v1alpha1.ConditionRebootAdmitted) != "True" {
+		return v1alpha1.StepBlocked, "iommu=pt removal is staged, but this node was Ready before the re-walk; waiting for the one-at-a-time reboot window (RebootAdmitted)"
+	}
+
+	// The admitted Ready-origin node drains gracefully before the reboot:
+	// cordon, evict controlled pods, and hold the window until the node is
+	// empty (or policy.drainTimeout expires). The controller enforces
+	// policy.rebootDelay between one node's completed reboot and the next
+	// node's admission.
+	drainNote := ""
+	if removeRunning && np != nil && np.Annotations[v1alpha1.ReadyRebootAnnotation] != "" {
+		if a.drainFn == nil {
+			return v1alpha1.StepBlocked, "serialized reboot drain is not configured"
+		}
+		done, drainMsg, err := a.drainFn(context.Background(), np, profile)
+		if err != nil {
+			return v1alpha1.StepBlocked, "node drain before serialized reboot: " + err.Error()
+		}
+		if !done {
+			return v1alpha1.StepBlocked, drainMsg
+		}
+		drainNote = drainMsg
 	}
 
 	// --- ONE reboot decision for everything this step staged (Kevin: "any
@@ -752,6 +836,7 @@ func stepAptPackages(a *Agent, np *v1alpha1.NodePrep, profile *v1alpha1.NodePrep
 	// has not booted with the parameters yet — an agent restart loses the
 	// in-memory request, and without this the walk would advance with
 	// hugepages/IOMMU applying only at some natural reboot.
+	removalReboot := removeRunning
 	switch {
 	case docaReboot:
 		riders := []string{}
@@ -760,6 +845,9 @@ func stepAptPackages(a *Agent, np *v1alpha1.NodePrep, profile *v1alpha1.NodePrep
 		}
 		if ibRefresh {
 			riders = append(riders, "ib_core netns_mode")
+		}
+		if removalReboot {
+			riders = append(riders, "iommu=pt removal")
 		}
 		msg := "DOCA host software installed; reboot loads the OFED driver stack"
 		if len(riders) > 0 {
@@ -772,10 +860,19 @@ func stepAptPackages(a *Agent, np *v1alpha1.NodePrep, profile *v1alpha1.NodePrep
 		if ibRefresh {
 			msg += "; ib_core netns_mode reloads at the same boot"
 		}
+		if removalReboot {
+			msg += "; iommu=pt removed from the cmdline"
+		}
 		a.requestRebootBg(v1alpha1.RebootGrubChanged, msg, "")
 	case ibRefresh:
-		a.requestRebootBg(v1alpha1.RebootIbCoreNetns,
-			fmt.Sprintf("ib_core netns_mode=%s staged; reboot required to reload ib_core", netnsMode), "")
+		msg := fmt.Sprintf("ib_core netns_mode=%s staged; reboot required to reload ib_core", netnsMode)
+		if removalReboot {
+			msg += "; iommu=pt removed from the cmdline"
+		}
+		a.requestRebootBg(v1alpha1.RebootIbCoreNetns, msg, "")
+	case removalReboot:
+		a.requestRebootBg(v1alpha1.RebootGrubChanged,
+			"iommu=pt removed from the managed grub cmdline; reboot required to apply", "")
 	}
 
 	// --- ledger message: what ran, what it rides ---
@@ -806,6 +903,19 @@ func stepAptPackages(a *Agent, np *v1alpha1.NodePrep, profile *v1alpha1.NodePrep
 		notes = append(notes, fmt.Sprintf("grub 90-nodeprep.cfg already arranged (%s); reboot applies it", strings.Join(grubNotRunning, " ")))
 	} else if len(grubWant) > 0 {
 		notes = append(notes, fmt.Sprintf("kernel cmdline has required parameters (%s)", strings.Join(grubWant, " ")))
+	}
+	if len(grubRemove) > 0 {
+		switch {
+		case needGrubWrite:
+			notes = append(notes, "iommu=pt removed from the managed grub cmdline")
+		case removeRunning:
+			notes = append(notes, "iommu=pt removal staged; reboot pending")
+		default:
+			notes = append(notes, "iommu=pt absent from the managed grub cmdline")
+		}
+	}
+	if drainNote != "" {
+		notes = append(notes, drainNote)
 	}
 	return v1alpha1.StepDone, strings.Join(notes, "; ")
 }

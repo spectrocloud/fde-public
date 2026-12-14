@@ -115,8 +115,10 @@ A profile without a `selection` block adopts no nodes.
 | **Parameter** | **Description** | **Type** | **Default Value** | **Required** |
 |---|---|---|---|---|
 | `devicePassthrough.enabled` | Binds every matching PCI function to `vfio-pci` for VM assignment. Requires `driverctl` on the host and an active IOMMU. Disabling does not undo earlier bindings. | Boolean | `false` | No |
-| `devicePassthrough.deviceIDs` | PCI IDs to hand to `vfio-pci`, as `vendor:device` (for example `10de:2bb5`). An ID with no matching function is reported but does not block the walk. | List of strings | `[]` | No |
-| `devicePassthrough.iommuPassthrough` | Adds `iommu=pt` to the managed kernel command line even when the IOMMU is already active. Ignored when `devicePassthrough.enabled` is false. Staged during provisioning, before the first reboot request, so a fresh node's first boot carries it. | Boolean | `false` | No |
+| `devicePassthrough.deviceIDs` | PCI IDs to hand to `vfio-pci`, as `vendor:device` (for example `10de:2bb5`). Also selects the GPUs for vGPU orchestration: only functions/GPUs whose ID is listed are managed, so this is required when `setvGPUs=true`. An ID with no matching function is reported but does not block the walk. | List of strings | `[]` | No |
+| `devicePassthrough.iommuPassthrough` | Adds `iommu=pt` to the managed kernel command line even when the IOMMU is already active. Ignored when `devicePassthrough.enabled` is false. When false with the section enabled, `iommu=pt` is actively removed from the managed drop-in. Staged during provisioning, before the first reboot request, so a fresh node's first boot carries it. | Boolean | `false` | No |
+| `devicePassthrough.setvGPUs` | Enables post-Ready NVIDIA vGPU orchestration for the GPUs selected by `devicePassthrough.deviceIDs` (required; an empty list configures no vGPU) instead of vfio-pci assignment. The vgpu-manager creates the VFs; the agent waits for them, prepares MIG for MIG-backed types, and writes the vGPU type to the first VFs. A vGPU type change is graceful and one node at a time: drain, evict the per-node vgpu-manager to reset VFs/driver/MIG, wait for the new manager and recreated VFs, configure, then uncordon. Non-GPU IDs still go through vfio-pci. On success the controller sets `nvidia.com/gpu.deploy.sandbox-device-plugin`, `nvidia.com/gpu.deploy.sandbox-validator` and `nvidia.com/gpu.deploy.vgpu-device-manager` to `"false"` on the node. | Boolean | `false` | No |
+| `devicePassthrough.vGPUType` | vGPU type shorthand (`DC-48C`, `DC-2-48C`, …) matched against the last token of `creatable_vgpu_types`. Required when `setvGPUs=true`. | String | Unset | No |
 
 ### `rails` — fabric adapters
 
@@ -146,11 +148,13 @@ Only adapters listed here are configured.
 |---|---|---|---|---|
 | `policy.controlDPU` | Allows DPU control. Required in addition to `northSouth.offloadEngine=true`. | Boolean | `false` | No |
 | `policy.disableACS` | Disables PCIe ACS on adapters, which peer-to-peer GPU traffic requires. Bridges upstream of local block devices (NVMe, SCSI/SATA) are **never** touched — clearing ACS there causes silent storage corruption under translated VT-d — and if the storage topology cannot be resolved the step blocks instead of sweeping. | Boolean | `false` | No |
+| `policy.rebootDelay` | Go duration (`5m`, `1h30m`) between one serialized reboot completing and the next Ready-origin node being admitted, letting workloads on the rebooted node stabilize. | String (duration) | Empty — no delay | No |
+| `policy.drainTimeout` | Go duration (`10m`) bounding the pre-reboot drain of a serialized reboot. On expiry the reboot proceeds with a `DrainTimeout` warning even if pods remain. | String (duration) | Empty — wait indefinitely | No |
 | `policy.maxConcurrentFlashes` | Fleet-wide flash window: how many nodes may flash at once. `0` means unlimited. | Integer or numeric string | `0` | No |
 | `policy.capiPause` | Pauses the CAPI Machine while the node is prepared. | Boolean | `false` | No |
 | `policy.workerRoleLabel` | Adds and restores the Kubernetes worker role label when the node is Ready; `ignore` leaves it untouched. | String (`manage`, `ignore`) | `manage` | No |
 | `policy.labelCompat` | Mirrors the legacy `spectrocloud.com/nodeprep` label during migration. `false` removes it when present. | Boolean | `false` | No |
-| `policy.taintEnabled` | Applies the `spectrocloud.com/nodeprep` taint at adoption and releases it only after boot verification. Set `false` for a non-disruptive run. | Boolean | `true` | No |
+| `policy.taintEnabled` | Applies the `spectrocloud.com/nodeprep` taint at adoption and releases it only after boot verification. While a node is held for a reboot (serialized Ready-origin queue or pending `RebootRequired`), the taint uses `PreferNoSchedule` instead of `NoSchedule`. Set `false` for a non-disruptive run. | Boolean | `true` | No |
 | `policy.rebootEnabled` | Allows the profile to request reboots. The agent also requires `agent.args.allowReboot`. | Boolean | `false` | No |
 | `policy.hostMutations` | Allows steps to mutate the host. The agent also requires `agent.args.hostMutations`. | Boolean | `false` | No |
 
@@ -184,6 +188,8 @@ Reserved: accepted by the schema but not applied yet.
 
 ## Upgrade
 
+- **Upgrading to 1.2.3** softens the nodeprep taint to `PreferNoSchedule` while a node is held for a reboot — the serialized Ready-origin reboot queue or a pending `RebootRequired` condition — so new workloads are steered away instead of blocked. The blocking `NoSchedule` form returns for the rest of the prep, and the taint is released only after Ready with boot verification.
+- **Upgrading to 1.2.2** makes `devicePassthrough.iommuPassthrough=false` an active removal: `iommu=pt` is stripped from the managed grub drop-in, and a node that was Ready before the re-walk is admitted one at a time; the admitted node is cordoned and drained before the reboot, `policy.rebootDelay` holds the next node back after the previous reboot completes, and `policy.drainTimeout` bounds the drain. It also adds `devicePassthrough.setvGPUs` / `vGPUType` for post-Ready NVIDIA vGPU orchestration over SR-IOV VFs for the GPUs listed in `devicePassthrough.deviceIDs` (required; an empty list configures no vGPU; wait for VFs, MIG setup for MIG-backed types, write the type to the first VFs; on success the controller labels the node to disable the sandbox device plugin/validator and vGPU device manager). The CRDs are chart templates, so a Helm or Palette upgrade applies the new schema automatically.
 - **Upgrading to 1.2.1** adds `spec.devicePassthrough` for PCI passthrough preparation (bind matching devices to `vfio-pci` via `driverctl`; `devicePassthrough.iommuPassthrough` optionally adds `iommu=pt` to the first boot), and makes `policy.disableACS` storage-safe: bridges upstream of local NVMe/SCSI devices are never touched, and an unresolvable storage topology blocks the step instead of sweeping. The CRDs are chart templates, so a Helm or Palette upgrade applies the new schema automatically; no manual CRD step is required. Existing profiles and NodePrep ledgers are preserved. Add `driverctl` to `firmware.doca.packages` on profiles that enable passthrough; the IOMMU kernel parameters are staged automatically when needed.
 - **Upgrading to 1.1.0** adds `selection.waitForFipsKernel`. The CRDs are chart templates, so a Helm or Palette upgrade applies the new schema automatically; no manual CRD step is required. Upgrades preserve existing `NodePrep` and `NodePrepProfile` objects and their progress ledgers.
   - Retry behavior also changed: a step now gets 10 counted attempts with a longer exponential backoff, and failures caused by an unavailable Kubernetes API server or a DNS server temporarily failing to respond no longer consume the retry budget.
@@ -287,4 +293,4 @@ spec:
 
 ## References
 
-- [NodePrep pack source](https://github.com/spectrocloud/fde-public/tree/main/software/ai-nodeprep/pack/ai-nodeprep-1.2.1)
+- [NodePrep pack source](https://github.com/spectrocloud/fde-public/tree/main/software/ai-nodeprep/pack/ai-nodeprep-1.2.3)

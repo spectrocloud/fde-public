@@ -58,6 +58,10 @@ type Controller struct {
 	// controller started (fresh-cluster bootstrap ordering) would never be
 	// seen again without it.
 	lastCRDProbe time.Time
+	// Last serialized-reboot completion observed, logged once per new
+	// completion so the controller pod shows the inter-node pacing.
+	lastRebootCompletion time.Time
+	lastRebootFrom       string
 }
 
 func New(client kubernetes.Interface, dyn dynamic.Interface, ns string) *Controller {
@@ -424,6 +428,14 @@ func (c *Controller) lifecycle(ctx context.Context, node *corev1.Node, profile *
 			labelsWant[v1alpha1.WorkerRoleLabel] = "\x00delete"
 		}
 	}
+	// Once the post-Ready vGPU pass succeeds, keep the GPU-operator components
+	// that conflict with SR-IOV vGPU off this node. Applied only while the
+	// condition is True; labels are not removed implicitly.
+	if k8sutil.ConditionStatus(np.Status.Conditions, v1alpha1.ConditionVGPUConfigured) == "True" {
+		labelsWant[v1alpha1.VGPUSandboxDevicePluginLabel] = v1alpha1.VGPULabelValue
+		labelsWant[v1alpha1.VGPUSandboxValidatorLabel] = v1alpha1.VGPULabelValue
+		labelsWant[v1alpha1.VGPUVGPUDeviceManagerLabel] = v1alpha1.VGPULabelValue
+	}
 	// Taint front-run: on a boot the agent has not confirmed yet the taint
 	// returns immediately, ahead of the agent's boot-detect patch (which
 	// flips BootVerified — TaintShouldExist's signal — at the agent's pace
@@ -433,7 +445,14 @@ func (c *Controller) lifecycle(ctx context.Context, node *corev1.Node, profile *
 	if !bootIDMatch {
 		wantTaint = wantTaint || pol.TaintsOn()
 	}
-	c.applyNodeChanges(ctx, node, wantTaint, labelsWant, phase, np.Name)
+	// A node queued for a reboot uses the non-blocking taint form so new
+	// workloads are merely steered away while it waits its turn; the normal
+	// blocking form returns for the rest of the prep after the reboot.
+	taintEffect := corev1.TaintEffectNoSchedule
+	if HeldForReboot(np) {
+		taintEffect = corev1.TaintEffectPreferNoSchedule
+	}
+	c.applyNodeChanges(ctx, node, wantTaint, taintEffect, labelsWant, phase, np.Name)
 
 	// --- CAPI pause ---
 	if pol.CAPause {
@@ -469,10 +488,12 @@ func (c *Controller) lifecycle(ctx context.Context, node *corev1.Node, profile *
 
 // applyNodeChanges updates the Node with the desired taint and label state,
 // with a small retry loop against update conflicts (same pattern as the
-// legacy controller). Events fire on taint transitions.
-func (c *Controller) applyNodeChanges(ctx context.Context, node *corev1.Node, wantTaint bool, labelsWant map[string]string, phase v1alpha1.Phase, npName string) {
+// legacy controller). wantEffect selects NoSchedule (normal prep) or
+// PreferNoSchedule (node held for a reboot). Events fire on taint transitions.
+func (c *Controller) applyNodeChanges(ctx context.Context, node *corev1.Node, wantTaint bool, wantEffect corev1.TaintEffect, labelsWant map[string]string, phase v1alpha1.Phase, npName string) {
 	// Fast path on the informer copy; the retry loop re-reads before writing.
-	taintChanged := k8sutil.HasTaint(node, v1alpha1.TaintKey) != wantTaint
+	currentEffect, taintCount := k8sutil.TaintStateFor(node, v1alpha1.TaintKey)
+	taintChanged := (wantTaint && (taintCount != 1 || currentEffect != wantEffect)) || (!wantTaint && taintCount != 0)
 	labelsChanged := false
 	for k, v := range labelsWant {
 		cur, ok := node.Labels[k]
@@ -495,17 +516,23 @@ func (c *Controller) applyNodeChanges(ctx context.Context, node *corev1.Node, wa
 			fmt.Printf("[nodeprep] failed getting node %s: %v\n", node.Name, err)
 			return
 		}
-		if !k8sutil.ApplyNodeChanges(n, wantTaint, v1alpha1.TaintKey, labelsWant) {
+		oldEffect := k8sutil.TaintEffectFor(node, v1alpha1.TaintKey)
+		if !k8sutil.ApplyNodeChanges(n, wantTaint, v1alpha1.TaintKey, wantEffect, labelsWant) {
 			return
 		}
 		_, err = c.client.CoreV1().Nodes().Update(ctx, n, metav1.UpdateOptions{})
 		if err == nil {
-			if k8sutil.HasTaint(n, v1alpha1.TaintKey) && !k8sutil.HasTaint(node, v1alpha1.TaintKey) {
+			newEffect := k8sutil.TaintEffectFor(n, v1alpha1.TaintKey)
+			switch {
+			case newEffect != "" && oldEffect == "":
 				k8sutil.Emit(ctx, c.client, v1alpha1.NodePrepKind, npName, corev1.EventTypeNormal, "TaintApplied",
-					"nodeprep taint held: node is owned by nodeprep")
-			} else if !k8sutil.HasTaint(n, v1alpha1.TaintKey) && k8sutil.HasTaint(node, v1alpha1.TaintKey) {
+					fmt.Sprintf("nodeprep taint held (%s): node is owned by nodeprep", newEffect))
+			case newEffect == "" && oldEffect != "":
 				k8sutil.Emit(ctx, c.client, v1alpha1.NodePrepKind, npName, corev1.EventTypeNormal, "TaintReleased",
 					fmt.Sprintf("nodeprep taint released: phase %s with boot verified", phase))
+			case newEffect != oldEffect:
+				k8sutil.Emit(ctx, c.client, v1alpha1.NodePrepKind, npName, corev1.EventTypeNormal, "TaintEffectChanged",
+					fmt.Sprintf("nodeprep taint effect %s -> %s (phase %s)", oldEffect, newEffect, phase))
 			}
 			return
 		}
@@ -549,7 +576,226 @@ func (c *Controller) refreshAdmissionConditions(ctx context.Context, np *v1alpha
 				fmt.Sprintf("%d other control-plane node(s) mid-prep; window holds %d (quorum floor)", busyCP, maxCP), 0) || changed
 		}
 	}
+	changed = c.refreshRebootAdmission(ctx, np, phase, pol, conds) || changed
+	changed = c.refreshVGPUChangeAdmission(ctx, np, conds) || changed
 	return changed
+}
+
+// refreshVGPUChangeAdmission serializes vGPU type swaps: exactly one node
+// carrying VGPUChangeAnnotation is admitted at a time. The holder keeps the
+// slot until its agent clears the annotation after the new type is configured.
+func (c *Controller) refreshVGPUChangeAdmission(ctx context.Context, np *v1alpha1.NodePrep, conds *[]metav1.Condition) bool {
+	set := func(status, reason, message string) bool {
+		changed := k8sutil.SetCondition(conds, v1alpha1.ConditionVGPUChangeAdmitted, status, reason, message, 0)
+		if changed {
+			fmt.Printf("[nodeprep] %s: vGPU type swap VGPUChangeAdmitted=%s/%s: %s\n", np.Name, status, reason, message)
+		}
+		return changed
+	}
+	if np.Annotations[v1alpha1.VGPUChangeAnnotation] == "" {
+		for i := range *conds {
+			if (*conds)[i].Type == v1alpha1.ConditionVGPUChangeAdmitted {
+				*conds = append((*conds)[:i], (*conds)[i+1:]...)
+				fmt.Printf("[nodeprep] %s: vGPU type-swap window condition cleared (swap annotations gone)\n", np.Name)
+				return true
+			}
+		}
+		return false
+	}
+	target := np.Annotations[v1alpha1.VGPUChangeAnnotation]
+	holder, inProgress, err := c.vgpuChangeHolder(ctx)
+	if err != nil {
+		return set("False", "ChangeWindowCheckFailed",
+			fmt.Sprintf("cannot determine the vGPU type-swap window (%v); admission held", err))
+	}
+	if holder == np.Name {
+		msg := fmt.Sprintf("one-at-a-time vGPU type-swap window granted for %s", target)
+		if inProgress {
+			msg += " (swap in progress)"
+		}
+		return set("True", v1alpha1.ReasonAdmitted, msg)
+	}
+	return set("False", v1alpha1.ReasonChangeWindowBusy,
+		fmt.Sprintf("waiting for %s's vGPU type swap (%s)", holder, target))
+}
+
+// vgpuChangeHolder returns the node that owns the vGPU type-swap window. A
+// node already mid-swap (VGPUChangeStateAnnotation set) keeps the slot even
+// if a lexicographically earlier node becomes a candidate later; otherwise
+// the first annotated non-Failed node is chosen.
+func (c *Controller) vgpuChangeHolder(ctx context.Context) (string, bool, error) {
+	list, err := c.dyn.Resource(nodePrepsGVR).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return "", false, err
+	}
+	var candidates, inProgress []string
+	for i := range list.Items {
+		item := &list.Items[i]
+		if item.GetAnnotations()[v1alpha1.VGPUChangeAnnotation] == "" {
+			continue
+		}
+		phase, _, _ := unstructured.NestedString(item.Object, "status", "phase")
+		if phase == string(v1alpha1.PhaseFailed) {
+			continue
+		}
+		candidates = append(candidates, item.GetName())
+		if item.GetAnnotations()[v1alpha1.VGPUChangeStateAnnotation] != "" {
+			inProgress = append(inProgress, item.GetName())
+		}
+	}
+	if len(inProgress) > 0 {
+		sortStrings(inProgress)
+		return inProgress[0], true, nil
+	}
+	if len(candidates) == 0 {
+		return "", false, nil
+	}
+	sortStrings(candidates)
+	return candidates[0], false, nil
+}
+
+// refreshRebootAdmission implements the one-at-a-time Ready-origin reboot
+// window for iommu=pt removal. The agent annotates a NodePrep whose re-walk
+// started from Ready; exactly one annotated node (the lexicographically
+// first, or any already rebooting) receives RebootAdmitted=True. The others
+// hold, so a fleet-wide profile change cannot reboot every worker at once.
+//
+// policy.rebootDelay holds the next node back until that long after the
+// previous node's serialized reboot completed, so its workloads can stabilize
+// before the next node is drained/rebooted.
+func (c *Controller) refreshRebootAdmission(ctx context.Context, np *v1alpha1.NodePrep, phase v1alpha1.Phase, pol v1alpha1.PolicySpec, conds *[]metav1.Condition) bool {
+	set := func(status, reason, message string) bool {
+		changed := k8sutil.SetCondition(conds, v1alpha1.ConditionRebootAdmitted, status, reason, message, 0)
+		if changed {
+			fmt.Printf("[nodeprep] %s: serialized reboot RebootAdmitted=%s/%s: %s\n", np.Name, status, reason, message)
+		}
+		return changed
+	}
+	if np.Annotations[v1alpha1.ReadyRebootAnnotation] == "" {
+		// No annotation: drop a stale admission condition.
+		for i := range *conds {
+			if (*conds)[i].Type == v1alpha1.ConditionRebootAdmitted {
+				*conds = append((*conds)[:i], (*conds)[i+1:]...)
+				fmt.Printf("[nodeprep] %s: serialized reboot window condition cleared (no ready-reboot annotation)\n", np.Name)
+				return true
+			}
+		}
+		return false
+	}
+	if phase == v1alpha1.PhaseReady || phase == v1alpha1.PhaseFailed {
+		return set("False", v1alpha1.ReasonNotApplicable,
+			"node is not mid-re-walk; the Ready-origin reboot window does not apply")
+	}
+	holder, rebooting, err := c.readyRebootHolder(ctx)
+	if err != nil {
+		return set("False", "RebootWindowCheckFailed",
+			fmt.Sprintf("cannot determine the one-at-a-time reboot window (%v); admission held", err))
+	}
+	if holder == "" {
+		return set("False", v1alpha1.ReasonRebootWindowBusy,
+			"no eligible annotated node found; admission held")
+	}
+	if !rebooting {
+		delay, delayErr := pol.RebootDelayDuration()
+		if delayErr != nil {
+			return set("False", v1alpha1.ReasonInvalidPolicy, delayErr.Error()+"; admission held")
+		}
+		if delay > 0 {
+			latest, from, latestErr := c.latestRebootCompletion(ctx)
+			if latestErr != nil {
+				return set("False", "RebootWindowCheckFailed",
+					fmt.Sprintf("cannot read serialized reboot completion times (%v); admission held", latestErr))
+			}
+			if !latest.IsZero() && time.Since(latest) < delay {
+				return set("False", v1alpha1.ReasonRebootDelay,
+					fmt.Sprintf("waiting %s for workloads to stabilize after %s's reboot (policy.rebootDelay=%s)",
+						(delay-time.Since(latest)).Round(time.Second), from, delay))
+			}
+		}
+	}
+	if holder == np.Name {
+		msg := "one-at-a-time Ready-origin reboot window granted"
+		if rebooting {
+			msg += " (in-flight reboot)"
+		}
+		return set("True", v1alpha1.ReasonAdmitted, msg)
+	}
+	return set("False", v1alpha1.ReasonRebootWindowBusy,
+		fmt.Sprintf("waiting for %s's Ready-origin reboot window", holder))
+}
+
+// readyRebootHolder picks the single annotated NodePrep allowed to reboot:
+// an already-rebooting annotated node wins (it must not lose its admission),
+// otherwise the lexicographically first annotated, mid-walk node. Ready and
+// Failed nodes do not hold the window.
+func (c *Controller) readyRebootHolder(ctx context.Context) (string, bool, error) {
+	list, err := c.dyn.Resource(nodePrepsGVR).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return "", false, err
+	}
+	var candidates, rebooting []string
+	for i := range list.Items {
+		item := &list.Items[i]
+		if item.GetAnnotations()[v1alpha1.ReadyRebootAnnotation] == "" {
+			continue
+		}
+		phase, _, _ := unstructured.NestedString(item.Object, "status", "phase")
+		if phase == string(v1alpha1.PhaseReady) || phase == string(v1alpha1.PhaseFailed) {
+			continue
+		}
+		candidates = append(candidates, item.GetName())
+		conds, _, _ := unstructured.NestedSlice(item.Object, "status", "conditions")
+		for _, cnd := range conds {
+			m, ok := cnd.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			if m["type"] == v1alpha1.ConditionRebootRequired && m["status"] == "True" {
+				rebooting = append(rebooting, item.GetName())
+			}
+		}
+	}
+	if len(rebooting) > 0 {
+		sortStrings(rebooting)
+		return rebooting[0], true, nil
+	}
+	if len(candidates) == 0 {
+		return "", false, nil
+	}
+	sortStrings(candidates)
+	return candidates[0], false, nil
+}
+
+// latestRebootCompletion returns the most recent serialized-reboot completion
+// timestamp recorded by an agent (RebootCompletedAnnotation) and the node it
+// came from.
+func (c *Controller) latestRebootCompletion(ctx context.Context) (time.Time, string, error) {
+	list, err := c.dyn.Resource(nodePrepsGVR).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return time.Time{}, "", err
+	}
+	var latest time.Time
+	var from string
+	for i := range list.Items {
+		item := &list.Items[i]
+		raw := item.GetAnnotations()[v1alpha1.RebootCompletedAnnotation]
+		if raw == "" {
+			continue
+		}
+		t, err := time.Parse(time.RFC3339, raw)
+		if err != nil {
+			continue
+		}
+		if t.After(latest) {
+			latest, from = t, item.GetName()
+		}
+	}
+	if latest.After(c.lastRebootCompletion) {
+		c.lastRebootCompletion = latest
+		c.lastRebootFrom = from
+		fmt.Printf("[nodeprep] %s: serialized reboot completed at %s\n", from, latest.UTC().Format(time.RFC3339))
+	}
+	return latest, from, nil
 }
 
 // expectedControlPlaneCount resolves the CP replica count for the quorum

@@ -24,6 +24,21 @@ func TaintShouldExist(phase v1alpha1.Phase, bootVerified bool, policy v1alpha1.P
 	return !(phase == v1alpha1.PhaseReady && bootVerified)
 }
 
+// HeldForReboot reports whether the node is queued for a nodeprep reboot: a
+// Ready-origin serialized reboot (the agent's ready-reboot annotation) or a
+// pending RebootRequired condition. While held, the controller uses the
+// PreferNoSchedule form of the taint so new workloads may still schedule
+// instead of being blocked on every node in the reboot queue.
+func HeldForReboot(np *v1alpha1.NodePrep) bool {
+	if np == nil {
+		return false
+	}
+	if np.Annotations[v1alpha1.ReadyRebootAnnotation] != "" {
+		return true
+	}
+	return k8sutil.ConditionStatus(np.Status.Conditions, v1alpha1.ConditionRebootRequired) == "True"
+}
+
 // AdmitFlashing is the fleet flash window (design §9.1): at most max nodes
 // flash concurrently (max <= 0 means unlimited in v0.1).
 func AdmitFlashing(busyOthers, max int) bool {

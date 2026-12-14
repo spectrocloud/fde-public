@@ -245,10 +245,13 @@ spec:
                     deviceIDs:
                       description: >-
                         PCI vendor:device IDs to hand to vfio-pci, e.g.
-                        "10de:2bb5". Every function on the node carrying one of
-                        these IDs is a target. An ID with no matching function is
-                        reported but does not block the walk, so one profile can
-                        be applied to a fleet with heterogeneous hardware.
+                        "10de:2bb5". Also selects the GPUs for vGPU
+                        orchestration: only functions/GPUs whose ID is listed
+                        are managed, so this is required when setvGPUs is true.
+                        Every function on the node carrying one of these IDs is
+                        a target. An ID with no matching function is reported
+                        but does not block the walk, so one profile can be
+                        applied to a fleet with heterogeneous hardware.
                       type: array
                       items:
                         type: string
@@ -258,14 +261,46 @@ spec:
                         Adds iommu=pt to the managed kernel command line even
                         when the running kernel already has an active IOMMU.
                         Only applies when enabled is true. false/omitted (the
-                        default) leaves the IOMMU mode alone; the agent still
-                        stages iommu=pt automatically when VFs are requested or
-                        when passthrough needs an inactive IOMMU enabled. The
+                        default) leaves the IOMMU mode alone when the section is
+                        disabled; when the section is enabled, false actively
+                        removes iommu=pt from the managed grub drop-in (and
+                        reboots if the running kernel still has it). The agent
+                        still stages iommu=pt automatically when VFs are
+                        requested or when passthrough needs an inactive IOMMU
+                        enabled, unless this enabled section sets it false. The
                         parameter is staged during provisioning, before the
                         provisioning stage's first reboot request, so a fresh
                         node's first boot carries it.
                       type: boolean
                       default: false
+                    setvGPUs:
+                      description: >-
+                        Turns the section into NVIDIA vGPU orchestration for
+                        the GPUs selected by deviceIDs (required; an empty list
+                        configures no vGPU) instead of vfio-pci assignment. The
+                        vgpu-manager creates the VFs and leaves them on the
+                        nvidia driver; the agent waits for the VFs after the
+                        node taint is released, prepares MIG when the selected
+                        type requires it, and writes the vGPU type to the first
+                        VFs. A vGPU type change is graceful and one node at a
+                        time: drain, evict the per-node vgpu-manager to reset
+                        VFs/driver/MIG, wait for the new manager and recreated
+                        VFs, configure, then uncordon. Non-GPU device IDs still
+                        go through the vfio-pci step. On success the controller
+                        sets the node labels
+                        nvidia.com/gpu.deploy.sandbox-device-plugin,
+                        nvidia.com/gpu.deploy.sandbox-validator and
+                        nvidia.com/gpu.deploy.vgpu-device-manager to "false".
+                        Only applies when enabled is true.
+                      type: boolean
+                      default: false
+                    vGPUType:
+                      description: >-
+                        vGPU type shorthand to configure when setvGPUs is true,
+                        e.g. DC-48C or DC-2-48C. It must match the last
+                        whitespace-separated token of a name in the VFs'
+                        creatable_vgpu_types list.
+                      type: string
                 rails:
                   description: Rail assignment by PCI function ("05:00").
                   type: array
@@ -355,11 +390,31 @@ spec:
                       description: Legacy migration shim. true mirrors the legacy spectrocloud.com/nodeprep label; the default (false) never writes it and removes it from the node when present.
                       type: boolean
                     taintEnabled:
-                      description: Default true. Held from adoption until boot-verify passes.
+                      description: >-
+                        Default true. The nodeprep taint is held from adoption
+                        until boot-verify passes. While the node is held for a
+                        reboot (serialized Ready-origin queue or pending
+                        RebootRequired) the effect is PreferNoSchedule, so new
+                        workloads are steered away rather than blocked;
+                        NoSchedule is used for the rest of the prep.
                       type: boolean
                     rebootEnabled:
                       description: Default false; agent also requires -allow-reboot.
                       type: boolean
+                    rebootDelay:
+                      description: >-
+                        Go duration (e.g. "5m") between one serialized reboot
+                        completing and the next Ready-origin node being
+                        admitted, so workloads on the rebooted node stabilize
+                        first. Empty/0 = no delay.
+                      type: string
+                    drainTimeout:
+                      description: >-
+                        Go duration (e.g. "10m") bounding the pre-reboot drain
+                        of a serialized reboot. When it elapses the reboot
+                        proceeds with a warning even if pods remain. Empty =
+                        wait for the drain indefinitely.
+                      type: string
                     hostMutations:
                       description: Default false. Gate for any step that mutates the host.
                       type: boolean
