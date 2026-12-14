@@ -923,7 +923,7 @@ func (a *Agent) nodeprepTaintPresent(ctx context.Context) bool {
 		return true
 	}
 	a.taintKnown = true
-	a.taintPresent = k8sutil.HasTaint(node, v1alpha1.TaintKey)
+	a.taintPresent = k8sutil.TaintEffectFor(node, v1alpha1.TaintKey) != ""
 	a.taintUntil = time.Now().Add(vgpuTaintTTL)
 	return a.taintPresent
 }

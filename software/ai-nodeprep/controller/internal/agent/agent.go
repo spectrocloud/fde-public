@@ -655,6 +655,15 @@ func (a *Agent) cycle(ctx context.Context, bootID string) {
 	// -allow-reboot there is nothing to wait for: keep walking so the
 	// blocked steps stay visible.
 	if a.allowReboot && k8sutil.ConditionStatus(np.Status.Conditions, v1alpha1.ConditionRebootRequired) == "True" {
+		// The request is durable in status, but the reboot command is a
+		// one-shot per agent process. A process that starts after the
+		// condition was recorded (agent rollout, crash) would otherwise hold
+		// the walk forever: re-arm the reboot from the condition it sees.
+		if !a.rebootIssued {
+			reason, message := rebootCondition(np)
+			a.logf("reboot requested and pending; re-arming it after an agent restart")
+			a.requestReboot(ctx, reason, message)
+		}
 		a.logf("reboot requested and pending; holding the walk until the boot_id changes")
 		return
 	}
@@ -1318,6 +1327,17 @@ func (a *Agent) patchCondition(ctx context.Context, c metav1.Condition) {
 	if err := a.patchStatus(ctx, map[string]interface{}{"conditions": conds}); err != nil {
 		a.logf("condition patch failed: %v", err)
 	}
+}
+
+// rebootCondition returns the recorded RebootRequired reason and message, so
+// a restarted agent can re-arm the durable request with its original context.
+func rebootCondition(np *v1alpha1.NodePrep) (reason, message string) {
+	for _, c := range np.Status.Conditions {
+		if c.Type == v1alpha1.ConditionRebootRequired && c.Status == metav1.ConditionTrue {
+			return c.Reason, c.Message
+		}
+	}
+	return "RebootRequired", "pending reboot recorded by an earlier agent process"
 }
 
 // requestReboot records the requirement in status and — once, per boot,

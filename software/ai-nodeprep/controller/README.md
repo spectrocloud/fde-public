@@ -46,11 +46,15 @@ Real, exercised end-to-end:
   verified. The admission count fails closed: an unreliable count holds
   admission rather than risking a second member. The worker-role label is
   never applied to control-plane nodes.
-- **Taint contract** (design §6.1): `spectrocloud.com/nodeprep:NoSchedule` is
+- **Taint contract** (design §6.1): the `spectrocloud.com/nodeprep` taint is
   applied at adoption and released **only** when the node reaches Ready with
-  boot-verify passed on the current boot. Because taints live in etcd, a
-  post-Ready reboot can't race workloads: drift or a new boot re-verifies,
-  and failure re-applies the taint.
+  boot-verify passed on the current boot. While the node is held for a reboot
+  — the serialized Ready-origin reboot queue or a pending `RebootRequired`
+  condition — the taint uses `PreferNoSchedule` instead of `NoSchedule`, so
+  new workloads are steered away but not blocked; the blocking form returns
+  for the rest of the prep. Because taints live in etcd, a post-Ready reboot
+  can't race workloads: drift or a new boot re-verifies, and failure
+  re-applies the taint.
 - **Boot protocol** (§5.2): boot_id changes are detected, counted per stage,
   and force re-verification before the taint is released.
 - **Reboot checkpoint** (§5.2): a step's reboot request is recorded, fires on

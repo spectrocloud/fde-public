@@ -111,7 +111,7 @@ spec:
     # indefinitely.
     #rebootDelay: 5m
     #drainTimeout: 10m
-    taintEnabled: true # default; shown for clarity
+    taintEnabled: true # default; NoSchedule normally, PreferNoSchedule while the node is held for a reboot
     rebootEnabled: true # flip with the agent's -allow-reboot
     hostMutations: true # flip with the agent's -host-mutations
 

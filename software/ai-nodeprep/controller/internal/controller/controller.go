@@ -445,7 +445,14 @@ func (c *Controller) lifecycle(ctx context.Context, node *corev1.Node, profile *
 	if !bootIDMatch {
 		wantTaint = wantTaint || pol.TaintsOn()
 	}
-	c.applyNodeChanges(ctx, node, wantTaint, labelsWant, phase, np.Name)
+	// A node queued for a reboot uses the non-blocking taint form so new
+	// workloads are merely steered away while it waits its turn; the normal
+	// blocking form returns for the rest of the prep after the reboot.
+	taintEffect := corev1.TaintEffectNoSchedule
+	if HeldForReboot(np) {
+		taintEffect = corev1.TaintEffectPreferNoSchedule
+	}
+	c.applyNodeChanges(ctx, node, wantTaint, taintEffect, labelsWant, phase, np.Name)
 
 	// --- CAPI pause ---
 	if pol.CAPause {
@@ -481,10 +488,12 @@ func (c *Controller) lifecycle(ctx context.Context, node *corev1.Node, profile *
 
 // applyNodeChanges updates the Node with the desired taint and label state,
 // with a small retry loop against update conflicts (same pattern as the
-// legacy controller). Events fire on taint transitions.
-func (c *Controller) applyNodeChanges(ctx context.Context, node *corev1.Node, wantTaint bool, labelsWant map[string]string, phase v1alpha1.Phase, npName string) {
+// legacy controller). wantEffect selects NoSchedule (normal prep) or
+// PreferNoSchedule (node held for a reboot). Events fire on taint transitions.
+func (c *Controller) applyNodeChanges(ctx context.Context, node *corev1.Node, wantTaint bool, wantEffect corev1.TaintEffect, labelsWant map[string]string, phase v1alpha1.Phase, npName string) {
 	// Fast path on the informer copy; the retry loop re-reads before writing.
-	taintChanged := k8sutil.HasTaint(node, v1alpha1.TaintKey) != wantTaint
+	currentEffect, taintCount := k8sutil.TaintStateFor(node, v1alpha1.TaintKey)
+	taintChanged := (wantTaint && (taintCount != 1 || currentEffect != wantEffect)) || (!wantTaint && taintCount != 0)
 	labelsChanged := false
 	for k, v := range labelsWant {
 		cur, ok := node.Labels[k]
@@ -507,17 +516,23 @@ func (c *Controller) applyNodeChanges(ctx context.Context, node *corev1.Node, wa
 			fmt.Printf("[nodeprep] failed getting node %s: %v\n", node.Name, err)
 			return
 		}
-		if !k8sutil.ApplyNodeChanges(n, wantTaint, v1alpha1.TaintKey, labelsWant) {
+		oldEffect := k8sutil.TaintEffectFor(node, v1alpha1.TaintKey)
+		if !k8sutil.ApplyNodeChanges(n, wantTaint, v1alpha1.TaintKey, wantEffect, labelsWant) {
 			return
 		}
 		_, err = c.client.CoreV1().Nodes().Update(ctx, n, metav1.UpdateOptions{})
 		if err == nil {
-			if k8sutil.HasTaint(n, v1alpha1.TaintKey) && !k8sutil.HasTaint(node, v1alpha1.TaintKey) {
+			newEffect := k8sutil.TaintEffectFor(n, v1alpha1.TaintKey)
+			switch {
+			case newEffect != "" && oldEffect == "":
 				k8sutil.Emit(ctx, c.client, v1alpha1.NodePrepKind, npName, corev1.EventTypeNormal, "TaintApplied",
-					"nodeprep taint held: node is owned by nodeprep")
-			} else if !k8sutil.HasTaint(n, v1alpha1.TaintKey) && k8sutil.HasTaint(node, v1alpha1.TaintKey) {
+					fmt.Sprintf("nodeprep taint held (%s): node is owned by nodeprep", newEffect))
+			case newEffect == "" && oldEffect != "":
 				k8sutil.Emit(ctx, c.client, v1alpha1.NodePrepKind, npName, corev1.EventTypeNormal, "TaintReleased",
 					fmt.Sprintf("nodeprep taint released: phase %s with boot verified", phase))
+			case newEffect != oldEffect:
+				k8sutil.Emit(ctx, c.client, v1alpha1.NodePrepKind, npName, corev1.EventTypeNormal, "TaintEffectChanged",
+					fmt.Sprintf("nodeprep taint effect %s -> %s (phase %s)", oldEffect, newEffect, phase))
 			}
 			return
 		}

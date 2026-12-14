@@ -390,7 +390,13 @@ spec:
                       description: Legacy migration shim. true mirrors the legacy spectrocloud.com/nodeprep label; the default (false) never writes it and removes it from the node when present.
                       type: boolean
                     taintEnabled:
-                      description: Default true. Held from adoption until boot-verify passes.
+                      description: >-
+                        Default true. The nodeprep taint is held from adoption
+                        until boot-verify passes. While the node is held for a
+                        reboot (serialized Ready-origin queue or pending
+                        RebootRequired) the effect is PreferNoSchedule, so new
+                        workloads are steered away rather than blocked;
+                        NoSchedule is used for the rest of the prep.
                       type: boolean
                     rebootEnabled:
                       description: Default false; agent also requires -allow-reboot.
