@@ -37,10 +37,12 @@ const (
 	driverctlConfDir = "driverctl.d"
 )
 
+const defaultSysBusPCIRoot = "/sys/bus/pci/devices"
+
 // Test seams: the unit environment has neither sysfs nor the host mount.
 var (
 	// sysBusPCIRoot is the PCI device tree the step scans.
-	sysBusPCIRoot = "/sys/bus/pci/devices"
+	sysBusPCIRoot = defaultSysBusPCIRoot
 	// iommuGroupsDir is the kernel's IOMMU-group tree. It is non-empty only
 	// when the IOMMU is active (VT-d/AMD-Vi enabled and the kernel driving
 	// it); vfio-pci devices cannot be used by a VM without it.
@@ -52,7 +54,15 @@ type ptDevice struct {
 	pci    string // 0000:b2:00.0
 	vendor string // 10de
 	device string // 2bb5
+	class  string // 0x030200 (GPU), 0x020000 (NIC), ...
 	driver string // current driver name, "" when unbound
+	isVF   bool   // SR-IOV virtual function (physfn link present)
+}
+
+// isGPUClass reports the PCI base class 0x03 (display/3D controller), the
+// class shared by GPU PFs and their VFs. vGPU mode leaves these on nvidia.
+func isGPUClass(class string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(class)), "0x03")
 }
 
 // normalizePCIID canonicalizes a spec device ID: page/templating whitespace,
@@ -134,7 +144,12 @@ func scanPassthroughDevices(want map[string]bool) ([]ptDevice, error) {
 		if !want[vendor+":"+device] {
 			continue
 		}
-		out = append(out, ptDevice{pci: e.Name(), vendor: vendor, device: device, driver: pciDriver(base)})
+		class, _ := os.ReadFile(filepath.Join(base, "class"))
+		_, vfErr := os.Stat(filepath.Join(base, "physfn"))
+		out = append(out, ptDevice{
+			pci: e.Name(), vendor: vendor, device: device,
+			class: strings.TrimSpace(string(class)), driver: pciDriver(base), isVF: vfErr == nil,
+		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].pci < out[j].pci })
 	return out, nil
@@ -246,12 +261,41 @@ func stepDevicePassthrough(a *Agent, np *v1alpha1.NodePrep, profile *v1alpha1.No
 	if err != nil {
 		return v1alpha1.StepFailed, fmt.Sprintf("scanning %s: %v", sysBusPCIRoot, err)
 	}
+	allDevs := devs
+	var skippedGPUParents []string
+	skippedGPUCount := 0
+	if profile.Spec.DevicePassthrough.SetVGPUs {
+		// vGPU mode: the parent GPUs and their VFs stay on the nvidia driver
+		// (the vgpu-manager creates the VFs, which bind to nvidia). Only
+		// non-GPU IDs in deviceIDs still go through the vfio-pci step.
+		kept := make([]ptDevice, 0, len(devs))
+		for _, d := range devs {
+			if isGPUClass(d.class) {
+				skippedGPUCount++
+				if !d.isVF {
+					skippedGPUParents = append(skippedGPUParents, d.pci)
+				}
+				continue
+			}
+			kept = append(kept, d)
+		}
+		devs = kept
+	}
 	if len(devs) == 0 {
+		if skippedGPUCount > 0 {
+			parents := "no parent GPU matched"
+			if len(skippedGPUParents) > 0 {
+				parents = strings.Join(skippedGPUParents, ", ")
+			}
+			return v1alpha1.StepDone, fmt.Sprintf(
+				"skipped %d GPU function(s) for vGPU mode (setvGPUs=true): %d parent GPU(s) (%s); parent GPUs and VFs stay on the nvidia driver",
+				skippedGPUCount, len(skippedGPUParents), parents)
+		}
 		return v1alpha1.StepDone, fmt.Sprintf("no PCI devices match %s; nothing to bind", strings.Join(ids, ", "))
 	}
 
 	matched := map[string]bool{}
-	for _, d := range devs {
+	for _, d := range allDevs {
 		matched[d.vendor+":"+d.device] = true
 	}
 	var missing []string

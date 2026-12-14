@@ -18,6 +18,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 
 	"spectrocloud.com/nodeprep/api/v1alpha1"
 	"spectrocloud.com/nodeprep/internal/k8sutil"
@@ -31,11 +32,16 @@ var nodePrepsGVR = schema.GroupVersionResource{Group: v1alpha1.GroupName, Versio
 // transientRetryError and the StepFailed arm of runStage (1.1.0).
 const maxStepAttempts = 10
 
+// podExecFunc executes a command in a pod container (test seam).
+type podExecFunc func(ctx context.Context, namespace, pod, container string, args []string) (string, error)
+
 // Agent is the node-side engine. It is stateless across restarts: all
 // progress lives in the NodePrep status (design §2 principle 1).
 type Agent struct {
 	client        kubernetes.Interface
 	dyn           dynamic.Interface
+	restConfig    *rest.Config
+	podExecFn     podExecFunc
 	nodeName      string
 	ns            string
 	interval      time.Duration
@@ -188,6 +194,19 @@ type Agent struct {
 	// host exec in full: quiet sweeps and tool dumps (mlxconfig/flint
 	// queries, the ACS lspci+setpci traffic) become visible again.
 	verbose bool
+
+	// vGPU orchestration (setvGPUs): cached nvidia-smi inventory keyed by
+	// boot and type; the TTL keeps the 3k-line dump off every 5s poll while
+	// the type is converging.
+	vgpuInvBoot string
+	vgpuInvType string
+	vgpuInvAt   time.Time
+	vgpuInfos   map[string]vgpuSMI
+
+	// nodeprep taint cache for the post-Ready vGPU gate.
+	taintKnown   bool
+	taintPresent bool
+	taintUntil   time.Time
 }
 
 // bootVerifyInterval paces the Ready-phase re-verification. A new boot
@@ -201,9 +220,9 @@ const bootVerifyInterval = 5 * time.Minute
 // used, which counted poll passes instead of reboots and reset on every
 // boot (bl-r1-c2-06 reboot-cycled live).
 
-func New(client kubernetes.Interface, dyn dynamic.Interface, nodeName, ns string, interval time.Duration, allowReboot, hostMutations, verbose bool, rebootCommand string) *Agent {
-	return &Agent{
-		client: client, dyn: dyn, nodeName: nodeName, ns: ns,
+func New(client kubernetes.Interface, dyn dynamic.Interface, restConfig *rest.Config, nodeName, ns string, interval time.Duration, allowReboot, hostMutations, verbose bool, rebootCommand string) *Agent {
+	a := &Agent{
+		client: client, dyn: dyn, restConfig: restConfig, nodeName: nodeName, ns: ns,
 		interval: interval, allowReboot: allowReboot, hostMutations: hostMutations,
 		verbose:           verbose,
 		rebootCommand:     rebootCommand,
@@ -217,6 +236,8 @@ func New(client kubernetes.Interface, dyn dynamic.Interface, nodeName, ns string
 		spcxDir:           func() string { return "/host/opt/spectrocloud/spcx" },
 		hostEtcDir:        func() string { return "/host/etc" },
 	}
+	a.podExecFn = a.execPod
+	return a
 }
 
 // Run drives the poll loop. Polling (rather than watches) keeps v0.1 small;
@@ -405,6 +426,17 @@ func (a *Agent) cycle(ctx context.Context, bootID string) {
 	if profile.Generation != np.Status.ObservedProfileGeneration {
 		a.logf("profile %s generation %d -> %d; re-opening all steps",
 			np.Spec.ProfileRef.Name, np.Status.ObservedProfileGeneration, profile.Generation)
+		// A node that was Ready before this re-walk may need a reboot to
+		// remove iommu=pt. Mark it so the controller can serialize those
+		// reboots across the fleet (one Ready-origin reboot at a time); the
+		// annotation is cleared after the boot or when the node is Ready
+		// again.
+		wasReady := np.Status.Phase == v1alpha1.PhaseReady
+		if wasReady && profile.Spec.DevicePassthrough.SuppressIOMMUPassthrough() {
+			if err := a.setAnnotation(np, v1alpha1.ReadyRebootAnnotation, "pending"); err != nil {
+				a.logf("ready-reboot annotation write failed: %v", err)
+			}
+		}
 		steps := np.Status.Steps
 		for i := range steps {
 			if steps[i].State == v1alpha1.StepPending {
@@ -508,6 +540,7 @@ func (a *Agent) cycle(ctx context.Context, bootID string) {
 			a.emit(ctx, corev1.EventTypeNormal, "BootDetected", fmt.Sprintf("boot changed %s -> %s; reboot #%d recorded", np.Status.BootID, bootID, total))
 			np.Status.BootID = bootID
 			np.Status.Conditions = conds
+			a.clearReadyRebootAnnotation(ctx, np)
 		}
 	}
 
@@ -615,7 +648,9 @@ func (a *Agent) cycle(ctx context.Context, bootID string) {
 		a.checkpointReboot(ctx)
 	case v1alpha1.PhaseReady:
 		a.pendingReboot = nil // goals met; the walk no longer owes a reboot
+		a.clearReadyRebootAnnotation(ctx, np)
 		a.verifyReady(ctx, np, profile, bootID)
+		a.reconcileVGPU(ctx, np, profile, bootID)
 	case v1alpha1.PhaseFailed:
 		a.pendingReboot = nil // hold; recovery is the resume annotation (design §5.2)
 	default:
@@ -664,6 +699,21 @@ func (a *Agent) removeAnnotation(ctx context.Context, key string) error {
 	})
 	_, err := a.dyn.Resource(nodePrepsGVR).Patch(ctx, a.nodeName, types.MergePatchType, patch, metav1.PatchOptions{})
 	return err
+}
+
+// clearReadyRebootAnnotation frees the one-at-a-time Ready-origin reboot
+// window: it runs after the reboot that removed iommu=pt, or when the node
+// reaches Ready without needing one. The controller then admits the next
+// annotated NodePrep.
+func (a *Agent) clearReadyRebootAnnotation(ctx context.Context, np *v1alpha1.NodePrep) {
+	if np == nil || np.Annotations[v1alpha1.ReadyRebootAnnotation] == "" {
+		return
+	}
+	if err := a.removeAnnotation(ctx, v1alpha1.ReadyRebootAnnotation); err != nil {
+		a.logf("ready-reboot annotation clear failed: %v", err)
+		return
+	}
+	delete(np.Annotations, v1alpha1.ReadyRebootAnnotation)
 }
 
 // setAnnotation patches one metadata annotation and mirrors it into np's

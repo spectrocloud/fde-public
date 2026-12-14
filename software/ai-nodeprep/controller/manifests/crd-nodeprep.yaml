@@ -174,3 +174,20 @@ spec:
                         type: string
                       linkSpeed:
                         type: string
+                vgpu:
+                  type: object
+                  properties:
+                    type:
+                      type: string
+                    state:
+                      type: string
+                    desiredInstances:
+                      type: integer
+                    configuredVFs:
+                      type: array
+                      items:
+                        type: string
+                    migProfileID:
+                      type: integer
+                    message:
+                      type: string

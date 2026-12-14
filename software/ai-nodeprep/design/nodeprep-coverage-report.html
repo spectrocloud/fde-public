@@ -2493,10 +2493,53 @@
      implemented — the storage exclusion guard is — so the step still clears ACS on non-storage
      bridges. That is the intended scope of the fix: protect storage, keep the P2P sweep.</p>
 </div>
+<h2><span class="no">§9</span>1.2.2 — iommu=pt removal, serialized reboots, vGPU orchestration (live)</h2>
+<p><b>iommuPassthrough=false is now an active removal.</b> With <code>devicePassthrough.enabled=true</code> the
+   agent strips the exact <code>iommu=pt</code> token from the managed grub drop-in (it does not disturb
+   <code>intel_iommu=on</code>/<code>amd_iommu=on</code>), requests a reboot when the running kernel still carries it, and
+   suppresses the VF rule's <code>iommu=pt</code>. A node that was Ready before the re-walk is annotated
+   (<code>nodeprep.spectrocloud.com/ready-reboot</code>); the controller grants exactly one such node a
+   <code>RebootAdmitted=True</code> window at a time (an already-rebooting node keeps the slot; Ready/Failed
+   nodes do not hold it). The same window is reusable for vGPU type changes.</p>
+<div class="callout ok">
+  <p><b>Live iommu evidence</b> (maas-adr-211, bm-a-rtx6k-2, 1.2.2 images): a profile generation
+     change with <code>enabled=true, iommuPassthrough=false</code> wrote the removal drop-in. The running
+     cmdline had no <code>iommu=pt</code>, so no reboot was issued; the ledger recorded
+     <code>iommu=pt removed from the managed grub cmdline</code>. The controller serialization
+     condition is unit-tested (<code>TestReadyRebootHolder</code>,
+     <code>TestRefreshRebootAdmission</code>, <code>TestStepAptPackagesIommuRemovalRebootSerialized</code>).</p>
+</div>
+<p><b>vGPU over SR-IOV VFs (<code>setvGPUs</code>).</b> The post-Ready pass waits for
+   <code>sriov_numvfs == sriov_totalvfs</code> and the per-node
+   <code>nvidia-vgpu-manager-daemonset</code> pod, runs <code>nvidia-smi vgpu -s -v</code> in that pod,
+   uses the type's <code>Max Instances</code> for the VF count, prepares MIG
+   (<code>nvidia-smi -mig 1</code> + <code>mig -cgi &lt;profile repeated Max Instances&gt; -C</code>)
+   only when the type's GPU Instance Profile ID is numeric and no instances exist, then writes the
+   decimal type ID from <code>creatable_vgpu_types</code> to the first N VFs and forces the rest to 0.
+   The pass is idempotent: if the intended VFs already carry the type, it does not re-read
+   <code>creatable_vgpu_types</code> on an active VF. GPU-class functions are skipped by the
+   vfio-pci step; non-GPU IDs still bind. On success the controller sets
+   <code>nvidia.com/gpu.deploy.sandbox-device-plugin</code>,
+   <code>nvidia.com/gpu.deploy.sandbox-validator</code> and
+   <code>nvidia.com/gpu.deploy.vgpu-device-manager</code> to <code>"false"</code> on the node.</p>
+<div class="callout ok">
+  <p><b>Live vGPU evidence</b> (bm-a-rtx6k-2, 2× RTX PRO 6000 Blackwell 96 GB, 48 VFs each):
+     <code>vGPUType: DC-48C</code> resolved through <code>nvidia-smi vgpu -s -v</code> (Type ID 1542,
+     Max Instances 2, GPU Instance Profile ID N/A). The ledger/status reported
+     <code>vGPU type DC-48C configured on 4 VF(s) (2 per GPU; MIG profile 0)</code> with
+     <code>configuredVFs: 0000:b2:00.2, 0000:b2:00.3, 0000:b4:00.2, 0000:b4:00.3</code>; all other VFs
+     remained 0. A later pass reported <i>already configured</i> without consulting the configured
+     VFs' creatable list, and the node labels were applied
+     (<code>sandbox-device-plugin=false, sandbox-validator=false, vgpu-device-manager=false</code>).
+     The vfio step reported <code>skipped 98 GPU function(s) for vGPU mode ... 2 parent GPU(s)</code>.
+     The MIG-backed path is unit-tested with live-shaped data (DC-2-48C, profile 35, Max Instances 2;
+     <code>-mig 1</code> and <code>-cgi 35,35 -C</code> once, then type 1575 on the first two VFs);
+     a live MIG switch was not performed to avoid disturbing the active regular vGPUs.</p>
+</div>
 <footer>
   NP-COV-001 · generated from live cluster evidence (NodePrep ledger, Kubernetes events, agent pod logs,
   host journal) · nodes bm-a-rtx6k-7 / bm-a-rtx6k-6, bl-r1-c2-02 / bl-r1-c2-04; run 3: bl-r1-c2-05 /
-  bl-r1-c2-06, vm-cp-pool-13 / -15 / -14; 1.2.1: bm-a-rtx6k-2 (maas-adr-211) · controller/agent 0.1.10 → 1.2.1 · sibling document to
+  bl-r1-c2-06, vm-cp-pool-13 / -15 / -14; 1.2.1/1.2.2: bm-a-rtx6k-2 (maas-adr-211) · controller/agent 0.1.10 → 1.2.2 · sibling document to
   design/nodeprep-controller-design.html (NP-CTRL-001)
 </footer>
 

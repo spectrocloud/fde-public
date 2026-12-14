@@ -125,5 +125,11 @@ spec:
   #    - 10de:2bb5
   #  # Add iommu=pt to the managed grub parameters even when the IOMMU is
   #  # already active. Staged during provisioning, before the first reboot,
-  #  # so a fresh node boots with it. Default false.
+  #  # so a fresh node boots with it. Default false (which, with enabled=true,
+  #  # actively removes iommu=pt from the managed drop-in).
   #  iommuPassthrough: true
+  #  # vGPU mode (Ada+ GPUs with SR-IOV VFs): the vgpu-manager creates the
+  #  # VFs; the agent waits for them after the taint is lifted, prepares MIG
+  #  # when the type is MIG-backed, and writes the type to the first VFs.
+  #  setvGPUs: true
+  #  vGPUType: DC-48C

@@ -138,11 +138,12 @@ func TestFlexIntWhitespaceTolerated(t *testing.T) {
 // exactly like offloadEngine; the deviceIDs array stays strings.
 func TestFlexDevicePassthroughBoolDecode(t *testing.T) {
 	p := &NodePrepProfile{}
-	in := `{"spec": {"devicePassthrough": {"enabled": "true", "iommuPassthrough": "true", "deviceIDs": ["10de:2bb5"]}}}`
+	in := `{"spec": {"devicePassthrough": {"enabled": "true", "iommuPassthrough": "true", "setvGPUs": "true", "vGPUType": "DC-48C", "deviceIDs": ["10de:2bb5"]}}}`
 	if err := json.Unmarshal([]byte(in), p); err != nil {
 		t.Fatalf("stringified enabled must decode: %v", err)
 	}
-	if !p.Spec.DevicePassthrough.Enabled || !p.Spec.DevicePassthrough.IommuPassthrough || !p.Spec.DevicePassthrough.On() {
+	if !p.Spec.DevicePassthrough.Enabled || !p.Spec.DevicePassthrough.IommuPassthrough ||
+		!p.Spec.DevicePassthrough.SetVGPUs || p.Spec.DevicePassthrough.VGPUType != "DC-48C" || !p.Spec.DevicePassthrough.On() {
 		t.Fatalf("bools not normalized: %+v", p.Spec.DevicePassthrough)
 	}
 	if len(p.Spec.DevicePassthrough.DeviceIDs) != 1 || p.Spec.DevicePassthrough.DeviceIDs[0] != "10de:2bb5" {

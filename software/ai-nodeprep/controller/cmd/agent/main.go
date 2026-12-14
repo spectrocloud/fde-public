@@ -78,7 +78,7 @@ func main() {
 	}
 	fmt.Printf("[nodeprep-agent] mode: %s, %s, %s\n", mode, rebootMode, logMode)
 
-	a := agent.New(client, dyn, *nodeName, *ns, *interval, *allowReboot, *hostMutations, *verbose, *rebootCommand)
+	a := agent.New(client, dyn, cfg, *nodeName, *ns, *interval, *allowReboot, *hostMutations, *verbose, *rebootCommand)
 	if err := a.Run(ctx); err != nil {
 		fmt.Fprintf(os.Stderr, "agent exited: %v\n", err)
 		os.Exit(1)

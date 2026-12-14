@@ -179,9 +179,11 @@ Requirements and semantics:
   off` suppresses the vendor parameter, leaving the operator responsible.
 - **`iommuPassthrough`** (default `false`) adds `iommu=pt` to the managed grub
   parameters even when the IOMMU is already active; it is ignored when
-  `enabled` is false. Like the implicit staging above, it is written during
-  provisioning before the first reboot request, so a fresh node's first boot
-  carries it.
+  `enabled` is false. When `enabled` is true and this is false, the agent
+  actively strips `iommu=pt` from the managed grub drop-in (even when VFs are
+  requested) and requests a reboot if the running kernel still carries it.
+  A node that was Ready before the re-walk does not reboot until the
+  controller grants the one-at-a-time `RebootAdmitted` window.
 - **Mutations must be allowed**: `policy.hostMutations: true` and the agent's
   `-host-mutations`.
 - **An ID with no matching function does not block.** The ledger message
@@ -189,6 +191,49 @@ Requirements and semantics:
 - **`enabled: false` (the default) does not undo earlier bindings.** The step
   skips; devices a previous profile moved to vfio-pci stay there. Return a
   device with `driverctl unset-override <pci>` on the host.
+
+### vGPU over SR-IOV VFs (`setvGPUs`)
+
+```yaml
+spec:
+  devicePassthrough:
+    enabled: true
+    deviceIDs: [10de:2bb5]
+    iommuPassthrough: true
+    setvGPUs: true
+    vGPUType: DC-48C        # or a MIG-backed type such as DC-2-48C
+```
+
+`setvGPUs: true` turns the section into post-Ready NVIDIA vGPU orchestration
+for the selected GPUs (Ada Lovelace and newer). The `deviceIDs` select the
+parent GPUs; GPU-class functions are skipped by the vfio-pci step, while any
+non-GPU IDs in the list are still bound to vfio-pci. The vgpu-manager pod owns
+VF creation and leaves the VFs on the nvidia driver.
+
+The pass runs only after the taint is released (otherwise the vgpu-manager
+cannot schedule), waits for `sriov_numvfs == sriov_totalvfs` on every selected
+GPU, and needs the per-node `nvidia-vgpu-manager-daemonset` pod. It then:
+
+1. Reads `nvidia-smi vgpu -s -v` in that pod and matches `vGPUType` against the
+   last token of the type name.
+2. Uses the type's `Max Instances` as the number of VFs to configure per GPU.
+3. If the type's `GPU Instance Profile ID` is numeric (MIG-backed), checks
+   `nvidia-smi mig -lgi`; when no instances exist it runs `nvidia-smi -mig 1`
+   and `nvidia-smi mig -cgi <id,id,...> -C` with `Max Instances` copies of the
+   profile ID, then waits for the type to appear in `creatable_vgpu_types`.
+4. Writes the decimal type ID from `creatable_vgpu_types` to the first
+   `Max Instances` VFs of each GPU (`nvidia/current_vgpu_type`) and forces all
+   remaining VFs to `0`.
+
+State is reported on the `VGPUConfigured` condition and `status.vgpu`; waiting
+and failure states never change the phase or re-apply the taint. On
+`VGPUConfigured=True`, the controller also labels the node
+`nvidia.com/gpu.deploy.sandbox-device-plugin=false`,
+`nvidia.com/gpu.deploy.sandbox-validator=false` and
+`nvidia.com/gpu.deploy.vgpu-device-manager=false`, disabling the GPU-operator
+components that conflict with SR-IOV vGPU. The pass is idempotent and re-runs
+after every boot. GPUs exposing `creatable_vgpu_types` are supported; older
+MDEV-based GPUs (with `mdev_supported_types`) are reported `Unsupported`.
 
 ## ACS disabling and storage-facing bridges (safety)
 

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	clientfake "k8s.io/client-go/kubernetes/fake"
 
 	"spectrocloud.com/nodeprep/api/v1alpha1"
@@ -47,6 +48,13 @@ func addPTDevice(t *testing.T, sysRoot, pci, vendor, device, driver string) {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(base, "device"), []byte("0x"+device+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	class := "0x020000"
+	if vendor == "10de" {
+		class = "0x030200"
+	}
+	if err := os.WriteFile(filepath.Join(base, "class"), []byte(class+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if driver != "" {
@@ -301,8 +309,7 @@ func TestGrubWantParamsPassthroughIOMMU(t *testing.T) {
 		DevicePassthrough: v1alpha1.DevicePassthroughSpec{Enabled: true, DeviceIDs: []string{"10de:2bb5"}},
 	}}
 
-	// Active IOMMU, iommuPassthrough unset (default false): no cmdline change,
-	// hence no extra reboot.
+	// Active IOMMU, iommuPassthrough false: no cmdline addition.
 	iommuGroupsDir = t.TempDir()
 	if err := os.MkdirAll(filepath.Join(iommuGroupsDir, "0"), 0o755); err != nil {
 		t.Fatal(err)
@@ -317,40 +324,44 @@ func TestGrubWantParamsPassthroughIOMMU(t *testing.T) {
 		t.Fatalf("iommuPassthrough=true must stage iommu=pt on an active IOMMU, got %v", got)
 	}
 
-	// VFs plus the explicit flag must not duplicate iommu=pt.
+	// An enabled section with iommuPassthrough=false suppresses the VF rule's
+	// iommu=pt too; pci=realloc and the vendor parameter still ride VFs.
 	pv := &v1alpha1.NodePrepProfile{Spec: v1alpha1.NodePrepProfileSpec{
 		EastWest:          v1alpha1.EastWestSpec{NumVFs: 4},
-		DevicePassthrough: v1alpha1.DevicePassthroughSpec{Enabled: true, DeviceIDs: []string{"10de:2bb5"}, IommuPassthrough: true},
+		DevicePassthrough: v1alpha1.DevicePassthroughSpec{Enabled: true, DeviceIDs: []string{"10de:2bb5"}},
 	}}
-	if got := grubWantParams(pv); len(got) != len(uniqueStrings(got)) {
-		t.Fatalf("duplicate kernel parameter in %v", got)
+	got := grubWantParams(pv)
+	if contains(got, "iommu=pt") {
+		t.Fatalf("iommuPassthrough=false must suppress the VF-driven iommu=pt, got %v", got)
+	}
+	if !contains(got, "pci=realloc") {
+		t.Fatalf("VF rules other than iommu=pt must remain, got %v", got)
+	}
+	pv.Spec.DevicePassthrough.IommuPassthrough = true
+	got = grubWantParams(pv)
+	if !contains(got, "iommu=pt") || len(got) != len(uniqueStrings(got)) {
+		t.Fatalf("VFs + explicit iommuPassthrough must add iommu=pt once, got %v", got)
 	}
 
-	// Inactive IOMMU: stage iommu=pt (and the vendor parameter when the CPU
-	// vendor is readable — the test host may be arm64, so only iommu=pt is
-	// asserted). Passthrough never asks for pci=realloc.
+	// Inactive IOMMU, iommuPassthrough false: the implicit passthrough block
+	// stages the vendor parameter but not iommu=pt. Passthrough never asks for
+	// pci=realloc.
 	iommuGroupsDir = t.TempDir()
 	p.Spec.DevicePassthrough.IommuPassthrough = false
-	got := grubWantParams(p)
-	if !contains(got, "iommu=pt") {
-		t.Fatalf("inactive IOMMU must stage iommu=pt, got %v", got)
+	got = grubWantParams(p)
+	if contains(got, "iommu=pt") {
+		t.Fatalf("iommuPassthrough=false must not stage iommu=pt on an inactive IOMMU, got %v", got)
 	}
 	if contains(got, "pci=realloc") {
 		t.Fatalf("passthrough must not demand pci=realloc, got %v", got)
 	}
 
-	// hostBoot.iommu=off suppresses the implicit vendor/IOMMU staging.
+	// hostBoot.iommu=off suppresses the implicit vendor staging.
 	p.Spec.HostBoot.IOMMU = "off"
-	if got := grubWantParams(p); contains(got, "iommu=pt") {
-		t.Fatalf("hostBoot.iommu=off must suppress implicit passthrough IOMMU staging, got %v", got)
-	}
-
-	// ...but an explicit iommuPassthrough is an operator override and still
-	// adds iommu=pt; the vendor parameter stays suppressed by "off".
 	p.Spec.DevicePassthrough.IommuPassthrough = true
 	got = grubWantParams(p)
 	if !contains(got, "iommu=pt") {
-		t.Fatalf("explicit iommuPassthrough must override hostBoot.iommu=off for iommu=pt, got %v", got)
+		t.Fatalf("explicit iommuPassthrough must still add iommu=pt, got %v", got)
 	}
 	if contains(got, "intel_iommu=on") || contains(got, "amd_iommu=on") {
 		t.Fatalf("hostBoot.iommu=off must still suppress the vendor IOMMU parameter, got %v", got)
@@ -413,6 +424,17 @@ func noIommuCmdline(t *testing.T) {
 	t.Cleanup(func() { grubCmdlineFile = old })
 }
 
+func iommuPtCmdline(t *testing.T) {
+	t.Helper()
+	f := filepath.Join(t.TempDir(), "cmdline")
+	if err := os.WriteFile(f, []byte("BOOT_IMAGE=/vmlinuz root=/dev/sda1 intel_iommu=on iommu=pt\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	old := grubCmdlineFile
+	grubCmdlineFile = f
+	t.Cleanup(func() { grubCmdlineFile = old })
+}
+
 func ptAptAgent(etc string, exec func(env []string, timeout time.Duration, name string, quiet bool, args []string) (string, error)) *Agent {
 	return &Agent{
 		hostMutations: true,
@@ -422,15 +444,18 @@ func ptAptAgent(etc string, exec func(env []string, timeout time.Duration, name 
 	}
 }
 
-// Default false must not add a grub parameter or a reboot on its own.
+// The enabled section with iommuPassthrough=false must actively remove
+// iommu=pt from the managed drop-in, even when no other grub parameter is
+// wanted. With the running kernel already clean, no reboot is requested.
 func TestStepAptPackagesIommuPassthroughDefaultOff(t *testing.T) {
 	activeIommuGroups(t)
 	noIommuCmdline(t)
 	etc := t.TempDir()
 	yes := true
+	updated := false
 	a := ptAptAgent(etc, func(_ []string, _ time.Duration, name string, _ bool, _ []string) (string, error) {
 		if name == "update-grub" {
-			t.Fatal("no grub change expected with iommuPassthrough=false and an active IOMMU")
+			updated = true
 		}
 		return "", nil
 	})
@@ -439,14 +464,76 @@ func TestStepAptPackagesIommuPassthroughDefaultOff(t *testing.T) {
 		Policy:            v1alpha1.PolicySpec{HostMutations: &yes},
 	}}
 	state, msg := stepAptPackages(a, &v1alpha1.NodePrep{}, profile)
-	if state != v1alpha1.StepDone || !strings.Contains(msg, "skipped") {
-		t.Fatalf("default-off passthrough: got %s %q, want Done/skipped", state, msg)
+	if state != v1alpha1.StepDone || !strings.Contains(msg, "iommu=pt removed") {
+		t.Fatalf("default-off passthrough: got %s %q, want Done with the removal note", state, msg)
+	}
+	if !updated {
+		t.Fatal("the removal must rewrite the drop-in and run update-grub")
+	}
+	dropin, err := os.ReadFile(filepath.Join(etc, "default/grub.d/90-nodeprep.cfg"))
+	if err != nil || !strings.Contains(string(dropin), `iommu=pt([[:space:]]|$)`) {
+		t.Fatalf("drop-in must strip iommu=pt exactly (err=%v): %q", err, dropin)
 	}
 	if len(a.pendingReboot) != 0 {
-		t.Fatalf("default-off passthrough must not request a reboot: %+v", a.pendingReboot)
+		t.Fatalf("a clean running cmdline needs no reboot: %+v", a.pendingReboot)
 	}
-	if _, err := os.Stat(filepath.Join(etc, "default/grub.d/90-nodeprep.cfg")); !os.IsNotExist(err) {
-		t.Fatalf("default-off passthrough must not write the grub dropin (err=%v)", err)
+}
+
+// If the running kernel still has iommu=pt, the removal needs a reboot. A
+// fresh node (no Ready-origin annotation) may take it immediately.
+func TestStepAptPackagesIommuRemovalRebootFreshNode(t *testing.T) {
+	activeIommuGroups(t)
+	iommuPtCmdline(t)
+	etc := t.TempDir()
+	yes := true
+	a := ptAptAgent(etc, func(_ []string, _ time.Duration, _ string, _ bool, _ []string) (string, error) {
+		return "", nil
+	})
+	profile := &v1alpha1.NodePrepProfile{Spec: v1alpha1.NodePrepProfileSpec{
+		DevicePassthrough: v1alpha1.DevicePassthroughSpec{Enabled: true, DeviceIDs: []string{"10de:2bb5"}},
+		Policy:            v1alpha1.PolicySpec{HostMutations: &yes},
+	}}
+	state, msg := stepAptPackages(a, &v1alpha1.NodePrep{}, profile)
+	if state != v1alpha1.StepDone {
+		t.Fatalf("fresh-node removal: got %s %q", state, msg)
+	}
+	if len(a.pendingReboot) != 1 || a.pendingReboot[0].reason != v1alpha1.RebootGrubChanged {
+		t.Fatalf("want one RebootGrubChanged request, got %+v", a.pendingReboot)
+	}
+}
+
+// A node that was Ready before the re-walk must wait for the controller to
+// grant the one-at-a-time RebootAdmitted window before firing the removal
+// reboot.
+func TestStepAptPackagesIommuRemovalRebootSerialized(t *testing.T) {
+	activeIommuGroups(t)
+	iommuPtCmdline(t)
+	etc := t.TempDir()
+	yes := true
+	a := ptAptAgent(etc, func(_ []string, _ time.Duration, _ string, _ bool, _ []string) (string, error) {
+		return "", nil
+	})
+	profile := &v1alpha1.NodePrepProfile{Spec: v1alpha1.NodePrepProfileSpec{
+		DevicePassthrough: v1alpha1.DevicePassthroughSpec{Enabled: true, DeviceIDs: []string{"10de:2bb5"}},
+		Policy:            v1alpha1.PolicySpec{HostMutations: &yes},
+	}}
+	np := &v1alpha1.NodePrep{}
+	np.Annotations = map[string]string{v1alpha1.ReadyRebootAnnotation: "pending"}
+
+	state, msg := stepAptPackages(a, np, profile)
+	if state != v1alpha1.StepBlocked || !strings.Contains(msg, "RebootAdmitted") || len(a.pendingReboot) != 0 {
+		t.Fatalf("serialized removal must block without admission: %s %q pending=%+v", state, msg, a.pendingReboot)
+	}
+
+	np.Status.Conditions = []metav1.Condition{{
+		Type:               v1alpha1.ConditionRebootAdmitted,
+		Status:             metav1.ConditionTrue,
+		Reason:             v1alpha1.ReasonAdmitted,
+		LastTransitionTime: metav1.Now(),
+	}}
+	state, msg = stepAptPackages(a, np, profile)
+	if state != v1alpha1.StepDone || len(a.pendingReboot) != 1 || a.pendingReboot[0].reason != v1alpha1.RebootGrubChanged {
+		t.Fatalf("admitted removal must request the reboot: %s %q pending=%+v", state, msg, a.pendingReboot)
 	}
 }
 
@@ -514,5 +601,52 @@ func TestStepAptPackagesIommuPassthroughDocaReboot(t *testing.T) {
 	}
 	if !a.pendingReboot[0].haltNow {
 		t.Fatalf("the DOCA install reboot must halt the pass: %+v", a.pendingReboot[0])
+	}
+}
+
+// vGPU mode leaves GPU-class functions (parent and VFs) on nvidia; the vfio
+// step must skip them entirely.
+func TestDevicePassthroughSkipsGPUsForVGPU(t *testing.T) {
+	sysRoot, etc, _, _ := ptRoots(t)
+	addPTDevice(t, sysRoot, "0000:b2:00.0", "10de", "2bb5", "nvidia")
+	a := ptAgent(etc, func(_ []string, _ time.Duration, _ string, _ bool, _ []string) (string, error) {
+		t.Fatal("no vfio binding expected for a GPU in vGPU mode")
+		return "", nil
+	})
+	p := ptProfile("10de:2bb5")
+	p.Spec.DevicePassthrough.SetVGPUs = true
+	p.Spec.DevicePassthrough.VGPUType = "DC-48C"
+	state, msg := stepDevicePassthrough(a, &v1alpha1.NodePrep{}, p)
+	if state != v1alpha1.StepDone || !strings.Contains(msg, "for vGPU mode") {
+		t.Fatalf("vGPU skip: %s %q", state, msg)
+	}
+}
+
+// Non-GPU IDs in the same profile still go through the vfio-pci step.
+func TestDevicePassthroughStillBindsNonGPUInVGPUMode(t *testing.T) {
+	sysRoot, etc, _, _ := ptRoots(t)
+	addPTDevice(t, sysRoot, "0000:b2:00.0", "10de", "2bb5", "nvidia")
+	addPTDevice(t, sysRoot, "0000:af:00.0", "15b3", "1017", "mlx5_core")
+	var calls []string
+	a := ptAgent(etc, func(_ []string, _ time.Duration, name string, _ bool, args []string) (string, error) {
+		calls = append(calls, name+" "+strings.Join(args, " "))
+		if args[0] == "set-override" {
+			if args[1] != "0000:af:00.0" {
+				t.Fatalf("unexpected set-override target: %v", args)
+			}
+			rebindPTDriver(t, sysRoot, args[1], vfioDriver)
+			writePT(t, etc, args[1], vfioDriver)
+		}
+		return "", nil
+	})
+	p := ptProfile("10de:2bb5", "15b3:1017")
+	p.Spec.DevicePassthrough.SetVGPUs = true
+	p.Spec.DevicePassthrough.VGPUType = "DC-48C"
+	state, msg := stepDevicePassthrough(a, &v1alpha1.NodePrep{}, p)
+	if state != v1alpha1.StepDone {
+		t.Fatalf("vGPU + NIC: %s %q", state, msg)
+	}
+	if len(calls) != 1 || !strings.Contains(calls[0], "0000:af:00.0") {
+		t.Fatalf("only the NIC should be bound, calls=%v", calls)
 	}
 }

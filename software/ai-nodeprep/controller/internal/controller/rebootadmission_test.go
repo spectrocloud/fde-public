@@ -1,0 +1,161 @@
+package controller
+
+import (
+	"context"
+	"testing"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
+	clientfake "k8s.io/client-go/kubernetes/fake"
+
+	"spectrocloud.com/nodeprep/api/v1alpha1"
+)
+
+func nodeprepObject(name, phase string, annotated, rebooting bool, conds ...metav1.Condition) *unstructured.Unstructured {
+	u := &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": v1alpha1.GroupName + "/" + v1alpha1.Version,
+		"kind":       v1alpha1.NodePrepKind,
+		"metadata":   map[string]interface{}{"name": name},
+		"status":     map[string]interface{}{"phase": phase},
+	}}
+	if annotated {
+		u.SetAnnotations(map[string]string{v1alpha1.ReadyRebootAnnotation: "pending"})
+	}
+	var list []interface{}
+	for _, c := range conds {
+		m := map[string]interface{}{
+			"type":               c.Type,
+			"status":             string(c.Status),
+			"reason":             c.Reason,
+			"lastTransitionTime": c.LastTransitionTime.Format("2006-01-02T15:04:05Z"),
+		}
+		list = append(list, m)
+	}
+	if rebooting {
+		list = append(list, map[string]interface{}{
+			"type":               v1alpha1.ConditionRebootRequired,
+			"status":             "True",
+			"reason":             v1alpha1.RebootGrubChanged,
+			"lastTransitionTime": metav1.Now().Format("2006-01-02T15:04:05Z"),
+		})
+	}
+	if len(list) > 0 {
+		_ = unstructured.SetNestedSlice(u.Object, list, "status", "conditions")
+	}
+	return u
+}
+
+func rebootAdmissionController(objs ...runtime.Object) *Controller {
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
+		runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{nodePrepsGVR: "NodePrepList"},
+		objs...)
+	return New(clientfake.NewSimpleClientset(), dyn, "nodeprep-system")
+}
+
+func TestReadyRebootHolder(t *testing.T) {
+	ctx := context.Background()
+
+	// No annotations: no holder.
+	c := rebootAdmissionController(
+		nodeprepObject("a", string(v1alpha1.PhaseProvisioning), false, false),
+	)
+	if h, err := c.readyRebootHolder(ctx); err != nil || h != "" {
+		t.Fatalf("no annotation: holder=%q err=%v", h, err)
+	}
+
+	// Two mid-walk annotated nodes: lexicographically first.
+	c = rebootAdmissionController(
+		nodeprepObject("node-b", string(v1alpha1.PhaseProvisioning), true, false),
+		nodeprepObject("node-a", string(v1alpha1.PhaseProvisioning), true, false),
+	)
+	if h, err := c.readyRebootHolder(ctx); err != nil || h != "node-a" {
+		t.Fatalf("first candidate: holder=%q err=%v", h, err)
+	}
+
+	// An already-rebooting node keeps the slot even if it sorts later.
+	c = rebootAdmissionController(
+		nodeprepObject("node-a", string(v1alpha1.PhaseProvisioning), true, false),
+		nodeprepObject("node-z", string(v1alpha1.PhaseProvisioning), true, true),
+	)
+	if h, err := c.readyRebootHolder(ctx); err != nil || h != "node-z" {
+		t.Fatalf("rebooting holder: holder=%q err=%v", h, err)
+	}
+
+	// Ready and Failed annotated nodes do not hold the window.
+	c = rebootAdmissionController(
+		nodeprepObject("node-a", string(v1alpha1.PhaseReady), true, false),
+		nodeprepObject("node-b", string(v1alpha1.PhaseFailed), true, false),
+		nodeprepObject("node-c", string(v1alpha1.PhaseProvisioning), true, false),
+	)
+	if h, err := c.readyRebootHolder(ctx); err != nil || h != "node-c" {
+		t.Fatalf("ready/failed excluded: holder=%q err=%v", h, err)
+	}
+}
+
+func TestRefreshRebootAdmission(t *testing.T) {
+	ctx := context.Background()
+	np := &v1alpha1.NodePrep{ObjectMeta: metav1.ObjectMeta{
+		Name:        "node-a",
+		Annotations: map[string]string{v1alpha1.ReadyRebootAnnotation: "pending"},
+	}}
+	c := rebootAdmissionController(
+		nodeprepObject("node-a", string(v1alpha1.PhaseProvisioning), true, false),
+		nodeprepObject("node-b", string(v1alpha1.PhaseProvisioning), true, false),
+	)
+
+	var conds []metav1.Condition
+	if !c.refreshRebootAdmission(ctx, np, v1alpha1.PhaseProvisioning, &conds) {
+		t.Fatal("admission condition must change")
+	}
+	if got := conditionStatus(conds, v1alpha1.ConditionRebootAdmitted); got != "True" {
+		t.Fatalf("holder must be admitted, got %q", got)
+	}
+
+	// A peer with the same annotation and a later name is held.
+	peer := &v1alpha1.NodePrep{ObjectMeta: metav1.ObjectMeta{
+		Name:        "node-b",
+		Annotations: map[string]string{v1alpha1.ReadyRebootAnnotation: "pending"},
+	}}
+	conds = nil
+	c.refreshRebootAdmission(ctx, peer, v1alpha1.PhaseProvisioning, &conds)
+	if got := conditionStatus(conds, v1alpha1.ConditionRebootAdmitted); got != "False" {
+		t.Fatalf("peer must be held, got %q", got)
+	}
+
+	// A Ready node does not hold the window.
+	ready := &v1alpha1.NodePrep{ObjectMeta: metav1.ObjectMeta{
+		Name:        "node-a",
+		Annotations: map[string]string{v1alpha1.ReadyRebootAnnotation: "pending"},
+	}}
+	conds = nil
+	c.refreshRebootAdmission(ctx, ready, v1alpha1.PhaseReady, &conds)
+	if got := conditionStatus(conds, v1alpha1.ConditionRebootAdmitted); got != "False" {
+		t.Fatalf("Ready node must be NotApplicable, got %q", got)
+	}
+	if len(conds) != 1 || conds[0].Reason != v1alpha1.ReasonNotApplicable {
+		t.Fatalf("Ready node reason = %+v", conds)
+	}
+
+	// No annotation: a stale condition is removed.
+	plain := &v1alpha1.NodePrep{ObjectMeta: metav1.ObjectMeta{Name: "node-c"}}
+	conds = []metav1.Condition{{Type: v1alpha1.ConditionRebootAdmitted, Status: metav1.ConditionTrue}}
+	if !c.refreshRebootAdmission(ctx, plain, v1alpha1.PhaseProvisioning, &conds) {
+		t.Fatal("stale condition removal must report a change")
+	}
+	if len(conds) != 0 {
+		t.Fatalf("stale condition not removed: %+v", conds)
+	}
+}
+
+func conditionStatus(conds []metav1.Condition, typ string) string {
+	for _, c := range conds {
+		if c.Type == typ {
+			return string(c.Status)
+		}
+	}
+	return ""
+}
