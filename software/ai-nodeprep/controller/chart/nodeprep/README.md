@@ -293,4 +293,4 @@ spec:
 
 ## References
 
-- [NodePrep pack source](https://github.com/spectrocloud/fde-public/tree/main/software/ai-nodeprep/pack/ai-nodeprep-1.2.2)
+- [NodePrep pack source](https://github.com/spectrocloud/fde-public/tree/main/software/ai-nodeprep/pack/ai-nodeprep-1.2.3)
