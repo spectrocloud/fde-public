@@ -387,6 +387,20 @@ spec:
                     rebootEnabled:
                       description: Default false; agent also requires -allow-reboot.
                       type: boolean
+                    rebootDelay:
+                      description: >-
+                        Go duration (e.g. "5m") between one serialized reboot
+                        completing and the next Ready-origin node being
+                        admitted, so workloads on the rebooted node stabilize
+                        first. Empty/0 = no delay.
+                      type: string
+                    drainTimeout:
+                      description: >-
+                        Go duration (e.g. "10m") bounding the pre-reboot drain
+                        of a serialized reboot. When it elapses the reboot
+                        proceeds with a warning even if pods remain. Empty =
+                        wait for the drain indefinitely.
+                      type: string
                     hostMutations:
                       description: Default false. Gate for any step that mutates the host.
                       type: boolean

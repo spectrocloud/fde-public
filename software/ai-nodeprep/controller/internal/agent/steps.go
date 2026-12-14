@@ -807,6 +807,26 @@ func stepAptPackages(a *Agent, np *v1alpha1.NodePrep, profile *v1alpha1.NodePrep
 		return v1alpha1.StepBlocked, "iommu=pt removal is staged, but this node was Ready before the re-walk; waiting for the one-at-a-time reboot window (RebootAdmitted)"
 	}
 
+	// The admitted Ready-origin node drains gracefully before the reboot:
+	// cordon, evict controlled pods, and hold the window until the node is
+	// empty (or policy.drainTimeout expires). The controller enforces
+	// policy.rebootDelay between one node's completed reboot and the next
+	// node's admission.
+	drainNote := ""
+	if removeRunning && np != nil && np.Annotations[v1alpha1.ReadyRebootAnnotation] != "" {
+		if a.drainFn == nil {
+			return v1alpha1.StepBlocked, "serialized reboot drain is not configured"
+		}
+		done, drainMsg, err := a.drainFn(context.Background(), np, profile)
+		if err != nil {
+			return v1alpha1.StepBlocked, "node drain before serialized reboot: " + err.Error()
+		}
+		if !done {
+			return v1alpha1.StepBlocked, drainMsg
+		}
+		drainNote = drainMsg
+	}
+
 	// --- ONE reboot decision for everything this step staged (Kevin: "any
 	// of them can stage a reboot at the end of that stage"). The DOCA
 	// install halts the pass now (bash v105 L353, requestRebootHalt 0.1.66);
@@ -893,6 +913,9 @@ func stepAptPackages(a *Agent, np *v1alpha1.NodePrep, profile *v1alpha1.NodePrep
 		default:
 			notes = append(notes, "iommu=pt absent from the managed grub cmdline")
 		}
+	}
+	if drainNote != "" {
+		notes = append(notes, drainNote)
 	}
 	return v1alpha1.StepDone, strings.Join(notes, "; ")
 }

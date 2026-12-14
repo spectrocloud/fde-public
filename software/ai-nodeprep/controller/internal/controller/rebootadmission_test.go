@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"testing"
+	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -63,7 +64,7 @@ func TestReadyRebootHolder(t *testing.T) {
 	c := rebootAdmissionController(
 		nodeprepObject("a", string(v1alpha1.PhaseProvisioning), false, false),
 	)
-	if h, err := c.readyRebootHolder(ctx); err != nil || h != "" {
+	if h, _, err := c.readyRebootHolder(ctx); err != nil || h != "" {
 		t.Fatalf("no annotation: holder=%q err=%v", h, err)
 	}
 
@@ -72,7 +73,7 @@ func TestReadyRebootHolder(t *testing.T) {
 		nodeprepObject("node-b", string(v1alpha1.PhaseProvisioning), true, false),
 		nodeprepObject("node-a", string(v1alpha1.PhaseProvisioning), true, false),
 	)
-	if h, err := c.readyRebootHolder(ctx); err != nil || h != "node-a" {
+	if h, _, err := c.readyRebootHolder(ctx); err != nil || h != "node-a" {
 		t.Fatalf("first candidate: holder=%q err=%v", h, err)
 	}
 
@@ -81,7 +82,7 @@ func TestReadyRebootHolder(t *testing.T) {
 		nodeprepObject("node-a", string(v1alpha1.PhaseProvisioning), true, false),
 		nodeprepObject("node-z", string(v1alpha1.PhaseProvisioning), true, true),
 	)
-	if h, err := c.readyRebootHolder(ctx); err != nil || h != "node-z" {
+	if h, rebooting, err := c.readyRebootHolder(ctx); err != nil || h != "node-z" || !rebooting {
 		t.Fatalf("rebooting holder: holder=%q err=%v", h, err)
 	}
 
@@ -91,7 +92,7 @@ func TestReadyRebootHolder(t *testing.T) {
 		nodeprepObject("node-b", string(v1alpha1.PhaseFailed), true, false),
 		nodeprepObject("node-c", string(v1alpha1.PhaseProvisioning), true, false),
 	)
-	if h, err := c.readyRebootHolder(ctx); err != nil || h != "node-c" {
+	if h, _, err := c.readyRebootHolder(ctx); err != nil || h != "node-c" {
 		t.Fatalf("ready/failed excluded: holder=%q err=%v", h, err)
 	}
 }
@@ -108,7 +109,7 @@ func TestRefreshRebootAdmission(t *testing.T) {
 	)
 
 	var conds []metav1.Condition
-	if !c.refreshRebootAdmission(ctx, np, v1alpha1.PhaseProvisioning, &conds) {
+	if !c.refreshRebootAdmission(ctx, np, v1alpha1.PhaseProvisioning, v1alpha1.PolicySpec{}, &conds) {
 		t.Fatal("admission condition must change")
 	}
 	if got := conditionStatus(conds, v1alpha1.ConditionRebootAdmitted); got != "True" {
@@ -121,7 +122,7 @@ func TestRefreshRebootAdmission(t *testing.T) {
 		Annotations: map[string]string{v1alpha1.ReadyRebootAnnotation: "pending"},
 	}}
 	conds = nil
-	c.refreshRebootAdmission(ctx, peer, v1alpha1.PhaseProvisioning, &conds)
+	c.refreshRebootAdmission(ctx, peer, v1alpha1.PhaseProvisioning, v1alpha1.PolicySpec{}, &conds)
 	if got := conditionStatus(conds, v1alpha1.ConditionRebootAdmitted); got != "False" {
 		t.Fatalf("peer must be held, got %q", got)
 	}
@@ -132,7 +133,7 @@ func TestRefreshRebootAdmission(t *testing.T) {
 		Annotations: map[string]string{v1alpha1.ReadyRebootAnnotation: "pending"},
 	}}
 	conds = nil
-	c.refreshRebootAdmission(ctx, ready, v1alpha1.PhaseReady, &conds)
+	c.refreshRebootAdmission(ctx, ready, v1alpha1.PhaseReady, v1alpha1.PolicySpec{}, &conds)
 	if got := conditionStatus(conds, v1alpha1.ConditionRebootAdmitted); got != "False" {
 		t.Fatalf("Ready node must be NotApplicable, got %q", got)
 	}
@@ -143,7 +144,7 @@ func TestRefreshRebootAdmission(t *testing.T) {
 	// No annotation: a stale condition is removed.
 	plain := &v1alpha1.NodePrep{ObjectMeta: metav1.ObjectMeta{Name: "node-c"}}
 	conds = []metav1.Condition{{Type: v1alpha1.ConditionRebootAdmitted, Status: metav1.ConditionTrue}}
-	if !c.refreshRebootAdmission(ctx, plain, v1alpha1.PhaseProvisioning, &conds) {
+	if !c.refreshRebootAdmission(ctx, plain, v1alpha1.PhaseProvisioning, v1alpha1.PolicySpec{}, &conds) {
 		t.Fatal("stale condition removal must report a change")
 	}
 	if len(conds) != 0 {
@@ -158,4 +159,63 @@ func conditionStatus(conds []metav1.Condition, typ string) string {
 		}
 	}
 	return ""
+}
+
+func annotatedCompletion(t *testing.T, name string, at time.Time) *unstructured.Unstructured {
+	t.Helper()
+	u := nodeprepObject(name, string(v1alpha1.PhaseProvisioning), false, false)
+	u.SetAnnotations(map[string]string{v1alpha1.RebootCompletedAnnotation: at.UTC().Format(time.RFC3339)})
+	return u
+}
+
+func TestRefreshRebootAdmissionRebootDelay(t *testing.T) {
+	ctx := context.Background()
+	np := &v1alpha1.NodePrep{ObjectMeta: metav1.ObjectMeta{
+		Name:        "node-a",
+		Annotations: map[string]string{v1alpha1.ReadyRebootAnnotation: "pending"},
+	}}
+
+	// A recent completion on another node holds the next admission.
+	c := rebootAdmissionController(
+		nodeprepObject("node-a", string(v1alpha1.PhaseProvisioning), true, false),
+		annotatedCompletion(t, "node-z", time.Now()),
+	)
+	var conds []metav1.Condition
+	c.refreshRebootAdmission(ctx, np, v1alpha1.PhaseProvisioning, v1alpha1.PolicySpec{RebootDelay: "5m"}, &conds)
+	if got := conditionStatus(conds, v1alpha1.ConditionRebootAdmitted); got != "False" {
+		t.Fatalf("recent completion must hold: %q %+v", got, conds)
+	}
+	if conds[0].Reason != v1alpha1.ReasonRebootDelay {
+		t.Fatalf("reason = %q, want %q", conds[0].Reason, v1alpha1.ReasonRebootDelay)
+	}
+
+	// A completion older than the delay admits the holder.
+	c = rebootAdmissionController(
+		nodeprepObject("node-a", string(v1alpha1.PhaseProvisioning), true, false),
+		annotatedCompletion(t, "node-z", time.Now().Add(-10*time.Minute)),
+	)
+	conds = nil
+	c.refreshRebootAdmission(ctx, np, v1alpha1.PhaseProvisioning, v1alpha1.PolicySpec{RebootDelay: "5m"}, &conds)
+	if got := conditionStatus(conds, v1alpha1.ConditionRebootAdmitted); got != "True" {
+		t.Fatalf("old completion must admit: %q %+v", got, conds)
+	}
+
+	// Invalid duration fails closed.
+	c = rebootAdmissionController(nodeprepObject("node-a", string(v1alpha1.PhaseProvisioning), true, false))
+	conds = nil
+	c.refreshRebootAdmission(ctx, np, v1alpha1.PhaseProvisioning, v1alpha1.PolicySpec{RebootDelay: "soon"}, &conds)
+	if got := conditionStatus(conds, v1alpha1.ConditionRebootAdmitted); got != "False" || conds[0].Reason != v1alpha1.ReasonInvalidPolicy {
+		t.Fatalf("invalid delay = %q %+v", got, conds)
+	}
+
+	// An already-rebooting holder keeps its admission regardless of the delay.
+	c = rebootAdmissionController(
+		nodeprepObject("node-a", string(v1alpha1.PhaseProvisioning), true, true),
+		annotatedCompletion(t, "node-z", time.Now()),
+	)
+	conds = nil
+	c.refreshRebootAdmission(ctx, np, v1alpha1.PhaseProvisioning, v1alpha1.PolicySpec{RebootDelay: "5m"}, &conds)
+	if got := conditionStatus(conds, v1alpha1.ConditionRebootAdmitted); got != "True" {
+		t.Fatalf("rebooting holder must stay admitted: %q %+v", got, conds)
+	}
 }

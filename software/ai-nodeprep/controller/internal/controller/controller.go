@@ -557,7 +557,7 @@ func (c *Controller) refreshAdmissionConditions(ctx context.Context, np *v1alpha
 				fmt.Sprintf("%d other control-plane node(s) mid-prep; window holds %d (quorum floor)", busyCP, maxCP), 0) || changed
 		}
 	}
-	changed = c.refreshRebootAdmission(ctx, np, phase, conds) || changed
+	changed = c.refreshRebootAdmission(ctx, np, phase, pol, conds) || changed
 	return changed
 }
 
@@ -566,7 +566,11 @@ func (c *Controller) refreshAdmissionConditions(ctx context.Context, np *v1alpha
 // started from Ready; exactly one annotated node (the lexicographically
 // first, or any already rebooting) receives RebootAdmitted=True. The others
 // hold, so a fleet-wide profile change cannot reboot every worker at once.
-func (c *Controller) refreshRebootAdmission(ctx context.Context, np *v1alpha1.NodePrep, phase v1alpha1.Phase, conds *[]metav1.Condition) bool {
+//
+// policy.rebootDelay holds the next node back until that long after the
+// previous node's serialized reboot completed, so its workloads can stabilize
+// before the next node is drained/rebooted.
+func (c *Controller) refreshRebootAdmission(ctx context.Context, np *v1alpha1.NodePrep, phase v1alpha1.Phase, pol v1alpha1.PolicySpec, conds *[]metav1.Condition) bool {
 	if np.Annotations[v1alpha1.ReadyRebootAnnotation] == "" {
 		// No annotation: drop a stale admission condition.
 		for i := range *conds {
@@ -581,10 +585,33 @@ func (c *Controller) refreshRebootAdmission(ctx context.Context, np *v1alpha1.No
 		return k8sutil.SetCondition(conds, v1alpha1.ConditionRebootAdmitted, "False", v1alpha1.ReasonNotApplicable,
 			"node is not mid-re-walk; the Ready-origin reboot window does not apply", 0)
 	}
-	holder, err := c.readyRebootHolder(ctx)
+	holder, rebooting, err := c.readyRebootHolder(ctx)
 	if err != nil {
 		return k8sutil.SetCondition(conds, v1alpha1.ConditionRebootAdmitted, "False", "RebootWindowCheckFailed",
 			fmt.Sprintf("cannot determine the one-at-a-time reboot window (%v); admission held", err), 0)
+	}
+	if holder == "" {
+		return k8sutil.SetCondition(conds, v1alpha1.ConditionRebootAdmitted, "False", v1alpha1.ReasonRebootWindowBusy,
+			"no eligible annotated node found; admission held", 0)
+	}
+	if !rebooting {
+		delay, delayErr := pol.RebootDelayDuration()
+		if delayErr != nil {
+			return k8sutil.SetCondition(conds, v1alpha1.ConditionRebootAdmitted, "False", v1alpha1.ReasonInvalidPolicy,
+				delayErr.Error()+"; admission held", 0)
+		}
+		if delay > 0 {
+			latest, from, latestErr := c.latestRebootCompletion(ctx)
+			if latestErr != nil {
+				return k8sutil.SetCondition(conds, v1alpha1.ConditionRebootAdmitted, "False", "RebootWindowCheckFailed",
+					fmt.Sprintf("cannot read serialized reboot completion times (%v); admission held", latestErr), 0)
+			}
+			if !latest.IsZero() && time.Since(latest) < delay {
+				return k8sutil.SetCondition(conds, v1alpha1.ConditionRebootAdmitted, "False", v1alpha1.ReasonRebootDelay,
+					fmt.Sprintf("waiting %s for workloads to stabilize after %s's reboot (policy.rebootDelay=%s)",
+						(delay-time.Since(latest)).Round(time.Second), from, delay), 0)
+			}
+		}
 	}
 	if holder == np.Name {
 		return k8sutil.SetCondition(conds, v1alpha1.ConditionRebootAdmitted, "True", v1alpha1.ReasonAdmitted,
@@ -598,10 +625,10 @@ func (c *Controller) refreshRebootAdmission(ctx context.Context, np *v1alpha1.No
 // an already-rebooting annotated node wins (it must not lose its admission),
 // otherwise the lexicographically first annotated, mid-walk node. Ready and
 // Failed nodes do not hold the window.
-func (c *Controller) readyRebootHolder(ctx context.Context) (string, error) {
+func (c *Controller) readyRebootHolder(ctx context.Context) (string, bool, error) {
 	list, err := c.dyn.Resource(nodePrepsGVR).List(ctx, metav1.ListOptions{})
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	var candidates, rebooting []string
 	for i := range list.Items {
@@ -627,13 +654,40 @@ func (c *Controller) readyRebootHolder(ctx context.Context) (string, error) {
 	}
 	if len(rebooting) > 0 {
 		sortStrings(rebooting)
-		return rebooting[0], nil
+		return rebooting[0], true, nil
 	}
 	if len(candidates) == 0 {
-		return "", nil
+		return "", false, nil
 	}
 	sortStrings(candidates)
-	return candidates[0], nil
+	return candidates[0], false, nil
+}
+
+// latestRebootCompletion returns the most recent serialized-reboot completion
+// timestamp recorded by an agent (RebootCompletedAnnotation) and the node it
+// came from.
+func (c *Controller) latestRebootCompletion(ctx context.Context) (time.Time, string, error) {
+	list, err := c.dyn.Resource(nodePrepsGVR).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return time.Time{}, "", err
+	}
+	var latest time.Time
+	var from string
+	for i := range list.Items {
+		item := &list.Items[i]
+		raw := item.GetAnnotations()[v1alpha1.RebootCompletedAnnotation]
+		if raw == "" {
+			continue
+		}
+		t, err := time.Parse(time.RFC3339, raw)
+		if err != nil {
+			continue
+		}
+		if t.After(latest) {
+			latest, from = t, item.GetName()
+		}
+	}
+	return latest, from, nil
 }
 
 // expectedControlPlaneCount resolves the CP replica count for the quorum

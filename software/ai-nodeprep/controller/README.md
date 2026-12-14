@@ -183,7 +183,15 @@ Requirements and semantics:
   actively strips `iommu=pt` from the managed grub drop-in (even when VFs are
   requested) and requests a reboot if the running kernel still carries it.
   A node that was Ready before the re-walk does not reboot until the
-  controller grants the one-at-a-time `RebootAdmitted` window.
+  controller grants the one-at-a-time `RebootAdmitted` window. The admitted
+  node is first cordoned and drained (controlled pods are evicted through the
+  Eviction API, honoring PodDisruptionBudgets; DaemonSet and static/mirror
+  pods are skipped, bare pods are left in place with a warning).
+  `policy.drainTimeout` bounds the drain and lets the reboot proceed with a
+  warning if it expires; `policy.rebootDelay` holds the next node back until
+  that long after the previous node's reboot completed, so its workloads can
+  stabilize. The agent uncordons the node after the reboot only if it
+  cordoned it.
 - **Mutations must be allowed**: `policy.hostMutations: true` and the agent's
   `-host-mutations`.
 - **An ID with no matching function does not block.** The ledger message

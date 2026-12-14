@@ -35,6 +35,10 @@ const maxStepAttempts = 10
 // podExecFunc executes a command in a pod container (test seam).
 type podExecFunc func(ctx context.Context, namespace, pod, container string, args []string) (string, error)
 
+// drainFunc drains the node before a serialized reboot. done=false means the
+// drain is still in progress; message is the ledger/condition text.
+type drainFunc func(ctx context.Context, np *v1alpha1.NodePrep, profile *v1alpha1.NodePrepProfile) (done bool, message string, err error)
+
 // Agent is the node-side engine. It is stateless across restarts: all
 // progress lives in the NodePrep status (design §2 principle 1).
 type Agent struct {
@@ -42,6 +46,8 @@ type Agent struct {
 	dyn           dynamic.Interface
 	restConfig    *rest.Config
 	podExecFn     podExecFunc
+	drainFn       drainFunc
+	evictPodFn    func(ctx context.Context, namespace, name string) error
 	nodeName      string
 	ns            string
 	interval      time.Duration
@@ -237,6 +243,8 @@ func New(client kubernetes.Interface, dyn dynamic.Interface, restConfig *rest.Co
 		hostEtcDir:        func() string { return "/host/etc" },
 	}
 	a.podExecFn = a.execPod
+	a.drainFn = a.drainNodeForReboot
+	a.evictPodFn = a.evictPod
 	return a
 }
 
@@ -538,9 +546,18 @@ func (a *Agent) cycle(ctx context.Context, bootID string) {
 		np.Status.Reboots.PerStage = perStage
 		if changedBoot {
 			a.emit(ctx, corev1.EventTypeNormal, "BootDetected", fmt.Sprintf("boot changed %s -> %s; reboot #%d recorded", np.Status.BootID, bootID, total))
+			// A serialized reboot just completed: record the time so the
+			// controller can hold the next node back for policy.rebootDelay,
+			// then free the window and restore schedulability.
+			if np.Annotations[v1alpha1.ReadyRebootAnnotation] != "" {
+				if err := a.setAnnotation(np, v1alpha1.RebootCompletedAnnotation, time.Now().UTC().Format(time.RFC3339)); err != nil {
+					a.logf("reboot-completed annotation write failed: %v", err)
+				}
+			}
 			np.Status.BootID = bootID
 			np.Status.Conditions = conds
 			a.clearReadyRebootAnnotation(ctx, np)
+			a.uncordonAfterDrain(ctx, np)
 		}
 	}
 
@@ -648,6 +665,7 @@ func (a *Agent) cycle(ctx context.Context, bootID string) {
 		a.checkpointReboot(ctx)
 	case v1alpha1.PhaseReady:
 		a.pendingReboot = nil // goals met; the walk no longer owes a reboot
+		a.uncordonAfterDrain(ctx, np)
 		a.clearReadyRebootAnnotation(ctx, np)
 		a.verifyReady(ctx, np, profile, bootID)
 		a.reconcileVGPU(ctx, np, profile, bootID)

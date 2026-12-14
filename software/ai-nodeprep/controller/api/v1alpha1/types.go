@@ -47,6 +47,17 @@ const (
 	// one such node at a time through ConditionRebootAdmitted; the agent
 	// clears the annotation after the reboot (or when it reaches Ready).
 	ReadyRebootAnnotation = "nodeprep.spectrocloud.com/ready-reboot"
+	// RebootCompletedAnnotation records when a serialized reboot completed
+	// (boot_id changed). policy.rebootDelay holds the next node back for that
+	// long, letting workloads on the rebooted node stabilize first.
+	RebootCompletedAnnotation = "nodeprep.spectrocloud.com/reboot-completed-at"
+	// DrainStartedAnnotation records when the agent began draining a node for
+	// a serialized reboot. policy.drainTimeout is measured from it.
+	DrainStartedAnnotation = "nodeprep.spectrocloud.com/drain-started-at"
+	// DrainCordonedAnnotation is "true" when the agent set the node's
+	// unschedulable flag itself. Only then does it uncordon after the reboot;
+	// an operator-cordoned node stays cordoned.
+	DrainCordonedAnnotation = "nodeprep.spectrocloud.com/drain-cordoned"
 )
 
 // Phase is the coarse lifecycle state (design §5.2, figure 3). The names map
@@ -118,6 +129,8 @@ const (
 	ReasonDriftDetected = "DriftDetected"
 	// Reboot admission reasons.
 	ReasonRebootWindowBusy = "RebootWindowBusy"
+	ReasonRebootDelay      = "RebootDelay"
+	ReasonInvalidPolicy    = "InvalidPolicy"
 	ReasonNotApplicable    = "NotApplicable"
 	// vGPU orchestration reasons.
 	ReasonWaitingForTaint       = "WaitingForTaint"
@@ -435,6 +448,14 @@ type PolicySpec struct {
 	TaintEnabled *bool `json:"taintEnabled,omitempty"`
 	// RebootEnabled defaults to false; the agent also requires -allow-reboot.
 	RebootEnabled *bool `json:"rebootEnabled,omitempty"`
+	// RebootDelay is a Go duration (e.g. "5m") between one serialized reboot
+	// completing and the next Ready-origin node being admitted. It gives
+	// workloads on the rebooted node time to stabilize. Empty/0 = no delay.
+	RebootDelay string `json:"rebootDelay,omitempty"`
+	// DrainTimeout is a Go duration (e.g. "10m") bounding the pre-reboot
+	// drain of a serialized reboot. When it elapses the reboot proceeds with
+	// a warning even if pods remain. Empty = wait for the drain indefinitely.
+	DrainTimeout string `json:"drainTimeout,omitempty"`
 	// HostMutations defaults to false: v0.1 steps are detect-only unless the
 	// agent runs with -host-mutations (design: experimental gate).
 	HostMutations *bool `json:"hostMutations,omitempty"`

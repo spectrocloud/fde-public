@@ -2501,6 +2501,14 @@
    (<code>nodeprep.spectrocloud.com/ready-reboot</code>); the controller grants exactly one such node a
    <code>RebootAdmitted=True</code> window at a time (an already-rebooting node keeps the slot; Ready/Failed
    nodes do not hold it). The same window is reusable for vGPU type changes.</p>
+<p><b>Drain and stabilization delay.</b> The admitted node is cordoned and drained before the reboot:
+   controlled pods are evicted through the Eviction API (PodDisruptionBudgets honored); DaemonSet,
+   static/mirror and bare pods are skipped (bare pods are left in place with a warning). The agent
+   uncordons only a node it cordoned itself. <code>policy.drainTimeout</code> bounds the drain and
+   lets the reboot proceed with a <code>DrainTimeout</code> warning when it expires;
+   <code>policy.rebootDelay</code> holds the next node back until that long after the previous
+   serialized reboot completed — the agent records <code>reboot-completed-at</code> when the boot_id
+   changes — so workloads have time to stabilize.</p>
 <div class="callout ok">
   <p><b>Live iommu evidence</b> (maas-adr-211, bm-a-rtx6k-2, 1.2.2 images): a profile generation
      change with <code>enabled=true, iommuPassthrough=false</code> wrote the removal drop-in. The running

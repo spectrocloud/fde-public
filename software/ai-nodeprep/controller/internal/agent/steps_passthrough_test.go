@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -513,6 +514,9 @@ func TestStepAptPackagesIommuRemovalRebootSerialized(t *testing.T) {
 	a := ptAptAgent(etc, func(_ []string, _ time.Duration, _ string, _ bool, _ []string) (string, error) {
 		return "", nil
 	})
+	a.drainFn = func(context.Context, *v1alpha1.NodePrep, *v1alpha1.NodePrepProfile) (bool, string, error) {
+		return true, "node drain complete", nil
+	}
 	profile := &v1alpha1.NodePrepProfile{Spec: v1alpha1.NodePrepProfileSpec{
 		DevicePassthrough: v1alpha1.DevicePassthroughSpec{Enabled: true, DeviceIDs: []string{"10de:2bb5"}},
 		Policy:            v1alpha1.PolicySpec{HostMutations: &yes},
@@ -648,5 +652,37 @@ func TestDevicePassthroughStillBindsNonGPUInVGPUMode(t *testing.T) {
 	}
 	if len(calls) != 1 || !strings.Contains(calls[0], "0000:af:00.0") {
 		t.Fatalf("only the NIC should be bound, calls=%v", calls)
+	}
+}
+
+// The serialized reboot holds the window while the drain is in progress.
+func TestStepAptPackagesIommuRemovalWaitsForDrain(t *testing.T) {
+	activeIommuGroups(t)
+	iommuPtCmdline(t)
+	etc := t.TempDir()
+	yes := true
+	a := ptAptAgent(etc, func(_ []string, _ time.Duration, _ string, _ bool, _ []string) (string, error) {
+		return "", nil
+	})
+	a.drainFn = func(context.Context, *v1alpha1.NodePrep, *v1alpha1.NodePrepProfile) (bool, string, error) {
+		return false, "draining before serialized reboot: 2 pod(s) still present", nil
+	}
+	profile := &v1alpha1.NodePrepProfile{Spec: v1alpha1.NodePrepProfileSpec{
+		DevicePassthrough: v1alpha1.DevicePassthroughSpec{Enabled: true, DeviceIDs: []string{"10de:2bb5"}},
+		Policy:            v1alpha1.PolicySpec{HostMutations: &yes},
+	}}
+	np := &v1alpha1.NodePrep{}
+	np.Annotations = map[string]string{v1alpha1.ReadyRebootAnnotation: "pending"}
+	np.Status.Conditions = []metav1.Condition{{
+		Type: v1alpha1.ConditionRebootAdmitted, Status: metav1.ConditionTrue,
+		Reason: v1alpha1.ReasonAdmitted, LastTransitionTime: metav1.Now(),
+	}}
+
+	state, msg := stepAptPackages(a, np, profile)
+	if state != v1alpha1.StepBlocked || !strings.Contains(msg, "draining before serialized reboot") {
+		t.Fatalf("drain in progress: %s %q", state, msg)
+	}
+	if len(a.pendingReboot) != 0 {
+		t.Fatalf("no reboot may be requested while draining: %+v", a.pendingReboot)
 	}
 }
