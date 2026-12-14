@@ -100,7 +100,10 @@ spec:
     controlDPU: false
     capiPause: false # pause the CAPI Machine while prepping
     workerRoleLabel: manage # demote at Finalizing, restore at Ready
-    maxConcurrentFlashes: 1 # fleet flash window
+    # Fleet-wide flash window: maximum number of NODES in the Flashing phase
+    # at once (0 = unlimited). A node counts once regardless of how many
+    # NICs/DPUs it flashes; this is not a per-NIC limit.
+    maxConcurrentFlashes: 1
     disableACS: false
     # Serialized Ready-origin reboots (iommu=pt removal): drain the node
     # first, then wait rebootDelay after the previous node's reboot completes
