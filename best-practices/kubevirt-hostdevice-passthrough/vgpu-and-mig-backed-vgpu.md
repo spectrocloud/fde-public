@@ -12,7 +12,7 @@ Since the Ada Lovelace generation, NVIDIA GPUs have switched to the native SR-IO
 * RTX PRO 4500 Blackwell Server Edition
 * Rubin, Vera Rubin NVL72
 
-For these GPUs, the NVIDIA GPU Operator can **only** create the VFs; it **cannot** orchestrate the assignment of vGPU types or setting up MIG-backed vGPUs. We will disable almost everything in the GPU Operator and use the AI Nodeprep Controller to handle the missing steps.
+For these GPUs, the NVIDIA GPU Operator can **only** create the VFs; it **cannot** orchestrate the assignment of vGPU types or setting up MIG-backed vGPUs. We will disable almost everything in the GPU Operator and use the AI Nodeprep Controller (v1.2.3 or later) to handle the missing steps.
 
 ## Building the vGPU Manager image (based on [this](https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/latest/gpu-operator-kubevirt.html#building-the-nvidia-vgpu-manager-image) guide)
 
